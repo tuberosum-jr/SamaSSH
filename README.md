@@ -78,7 +78,9 @@ python samactl.py --json changes.since cursor=0
 
 ## Configure a real target
 
-Run `python samactl.py init` (or use `examples/config.example.json`) then edit:
+Open **Target settings** in the sidebar. The graphical dialog edits the target name, host, port, username, SSH key path, monitored systemd services, configured actions (add/edit/delete), AI action policy and UI language, then writes the JSON config for you. Connection, policy and language changes take effect after restarting SamaSSH. **Open config folder** opens Explorer with the config file selected (and **Copy path** is the fallback); a starter config is created if none exists yet.
+
+You can still edit the file directly, or run `python samactl.py init` / use `examples/config.example.json`:
 
 `%APPDATA%\SamaSSH\config.json` (`~/AppData/Roaming/...` on Windows; `SAMASSH_HOME` overrides)
 
@@ -197,7 +199,7 @@ samactl.exe --json action.request id=reload-web
 samactl.exe --json changes.since cursor=0
 ```
 
-真实目标配置位于 `%APPDATA%\SamaSSH\config.json`（或回退的数据目录）；可先运行 `python samactl.py init` 生成示例再编辑。SSH 主机密钥必须已存在于 `~/.ssh/known_hosts`，口令仅在内存中询问，不保存。
+真实目标可以在侧栏 **目标设置** 的图形窗口里编辑：名称、主机、端口、用户名、SSH 密钥路径、监控的 systemd 服务、动作（添加/编辑/删除）、AI 动作权限和界面语言，保存时会自动写入 `%APPDATA%\SamaSSH\config.json`（或回退的数据目录）。连接、权限或语言变更需重启 SamaSSH 生效。**打开配置文件夹** 会在资源管理器中选中配置文件，失败时可点 **复制路径**；若还没有配置会先生成可编辑的示例。仍可直接编辑 JSON 或运行 `python samactl.py init`。SSH 主机密钥必须已存在于 `~/.ssh/known_hosts`，口令仅在内存中询问，不保存。
 
 ## Alpha 限制
 

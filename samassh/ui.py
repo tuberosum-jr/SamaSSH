@@ -20,6 +20,7 @@ from .core import COMMANDS, CommandFailure, SamaSSHCore
 from .history_store import HistoryStore
 from .i18n import EN, localize_tree, tr
 from .metrics import derive_metrics
+from .settings_ui import SettingsDialog
 from .ssh_backend import BackendError, PassphraseRequired, SSHBackend
 
 
@@ -585,19 +586,16 @@ class SamaSSHApp:
             messagebox.showinfo("SamaSSH", "语言已设置为中文，请重新启动 SamaSSH 后生效。")
 
     def _settings(self):
-        dialog = tk.Toplevel(self.root); dialog.title("目标设置"); dialog.configure(bg=BG); dialog.transient(self.root); dialog.resizable(False, False)
-        body = tk.Frame(dialog, bg=BG, padx=24, pady=20); body.pack(fill="both", expand=True)
-        tk.Label(body, text="SamaSSH alpha 使用配置文件", bg=BG, fg=FG, font=(FONT, 15, "bold"), anchor="w").pack(fill="x")
-        tk.Label(body, text=f"编辑以下文件里的 target、services、actions、autonomy，然后重新启动：\n{config_path()}", bg=BG, fg=MUTED, font=BODY, justify="left", wraplength=600).pack(fill="x", pady=(10, 12))
-        note = tk.Text(body, bg=DEEP, fg=FG, relief="flat", bd=0, highlightthickness=0, font=("Consolas", 9), height=9, width=68, padx=10, pady=8)
-        note.pack(fill="x")
-        try: text = config_path().read_text(encoding="utf-8") if config_path().exists() else json.dumps({"target": {"name": "Example", "host": "203.0.113.10", "port": 22, "username": "deploy", "key_path": "~/.ssh/id_ed25519", "services": ["ssh.service", "nginx.service"]}, "actions": [], "autonomy": "confirm"}, ensure_ascii=False, indent=2)
-        except OSError: text = ""
-        self._set_readonly(note, text)
-        row = tk.Frame(body, bg=BG); row.pack(fill="x", pady=(12, 0))
-        self.button(row, "打开配置文件夹", lambda: (config_path().parent.mkdir(parents=True, exist_ok=True), os.startfile(str(config_path().parent))), compact=True).pack(side="left")
-        self.button(row, "关闭", dialog.destroy, compact=True).pack(side="right")
-        localize_tree(dialog, self.lang)
+        SettingsDialog(self.root, self.config, self.lang, self._settings_saved)
+
+    def _settings_saved(self, new_config):
+        restarted = (new_config.target != self.config.target or new_config.autonomy != self.config.autonomy or new_config.language != self.config.language)
+        self.config = new_config
+        self._render_actions()
+        if restarted:
+            self.status_var.set("设置已保存，重启 SamaSSH 后生效 / Saved; restart SamaSSH to apply")
+        else:
+            self.status_var.set("设置已保存 / Settings saved")
 
     def close(self):
         if self.closing: return
