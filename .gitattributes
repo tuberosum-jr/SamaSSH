@@ -1,0 +1,6 @@
+# Keep source files checked out with consistent line endings.
+* text=auto
+
+# Make the Python implementation explicit to GitHub Linguist.
+*.py linguist-detectable=true
+*.py linguist-language=Python
