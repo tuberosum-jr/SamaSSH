@@ -1,0 +1,28 @@
+{
+  "target": {
+    "name": "Example VPS",
+    "host": "203.0.113.10",
+    "port": 22,
+    "username": "deploy",
+    "key_path": "~/.ssh/id_ed25519",
+    "services": ["ssh.service", "nginx.service"]
+  },
+  "actions": [
+    {
+      "id": "reload-web",
+      "title": "Reload web server",
+      "description": "Reload Nginx after a configuration change.",
+      "command": "systemctl reload nginx.service",
+      "risk": "confirm"
+    },
+    {
+      "id": "disk-usage",
+      "title": "Disk usage",
+      "description": "Read-only diagnostic action.",
+      "command": "df -h /",
+      "risk": "read_only"
+    }
+  ],
+  "autonomy": "confirm",
+  "dock_height": 190
+}

@@ -1,0 +1,2 @@
+paramiko==3.5.1
+# build only: PyInstaller==6.16.0
