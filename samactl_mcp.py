@@ -7,6 +7,7 @@ import sys
 
 from samassh.bridge import BridgeClient
 from samassh.core import CommandFailure
+from samassh import __version__
 
 
 TOOL_PREFIX = "samassh_"
@@ -45,7 +46,7 @@ def main() -> int:
         if method == "initialize":
             params = message.get("params", {})
             protocol = params.get("protocolVersion", "2024-11-05")
-            result = {"protocolVersion": protocol, "capabilities": {"tools": {}}, "serverInfo": {"name": "samassh", "version": "0.1.0-alpha"}}
+            result = {"protocolVersion": protocol, "capabilities": {"tools": {}}, "serverInfo": {"name": "samassh", "version": __version__}}
         elif method == "tools/list":
             try:
                 description = client.call("system.describe", {})
