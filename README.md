@@ -1,6 +1,6 @@
 # SamaSSH
 
-**A local-first, AI-native operations console — alpha 0.1.**
+**A local-first, AI-native operations console — alpha 0.2 (semantic-view preview).**
 
 `Sama` means “same, together, equal” in several Austronesian languages. SamaSSH is named for **equal access to the same capabilities**: an AI should not be a subordinate user of a human tool, and a human should not exist merely to operate things for an AI. Both are first-class users of the same state, actions and activity record.
 
@@ -29,17 +29,36 @@ SamaSSH is not an “AI-enhanced” SSH client, because that framing starts with
 
 Local-first suits small projects and small servers because the hard parts of a control plane — identity, policy, UI, audit and session state — are already local to a single owner. That removes multi-tenant hosting, distributed identity, HA infrastructure and per-seat SaaS costs. It is not the right trade-off for a large team needing central RBAC, shared live sessions and 24/7 server-side automation; that would require a separate team/control-plane design, not a cloud login bolted onto this alpha.
 
-> Status: architecture prototype. The machine interface is read-only except configured `action.request`, which requires human approval in the GUI by default. It currently targets generic Linux servers over OpenSSH with key authentication. No product-specific names, hosts, ports or paths are built in.
+> Status: architecture prototype. Alpha 0.2 adds canonical agent-readable **semantic views**, stable object IDs, a shared dispatcher for GUI controls and AI tools, exact object highlighting, and a long-poll event stream. Not every widget is generated from a view yet; see “Honest limits”.
 
 ## What works in this alpha
 
+### Agent views (new in 0.2)
+
+- `view.describe` lists the semantic views: `overview`, `metrics`, `files`, `actions`, `settings`, `guide`.
+- `view.get id=overview` returns stable IDs such as `overview.metric.cpu` and `overview.service.nginx.service`, with values, units, state and freshness. It is the same data the GUI cards/services show; it is not a screenshot or DOM dump.
+- Objects carry their own affordances. For example `actions.item.reload-web.actions[0]` is `{command:"action.request", args:{id:"reload-web"}, enabled:true}`. Controls such as `global.refresh`, `sidebar.settings`, `sidebar.language` and `dock.clear` have stable IDs too.
+- `view.get id=actions` includes pending approval objects but deliberately does **not** expose Allow/Deny as AI-callable actions. Human governance is not a capability gap for AI.
+- `view.get id=settings` exposes the editable local config and field objects. `settings.update` and `language.set` are ordinary commands subject to the same policy.
+- `view.get id=metrics` includes the four chart objects plus the top-process objects shown in the Metrics page's compact process strip. `verbose=true` adds decimated points.
+- `view.get id=files path=/srv/site` returns directory/file objects with stable path IDs and preview/open affordances, and updates the Files page to the same path.
+
+### Shared execution and visibility (new in 0.2)
+
+- GUI navigation, refresh, connect, settings, language, file open/preview, action request and the dock clear button go through `SamaSSHApp.invoke(name,args,actor)` — the same dispatcher used by `samactl` and MCP. GUI settings save is also `settings.update`.
+- `refresh`, `connection.connect`, `settings.open`, `settings.update`, `language.set`, `action.request` and `ui.dock.clear` are in the command catalog with `effect` and `safety` metadata.
+- AI-initiated settings/policy/language changes respect `autonomy`: `read_only` refuses, `confirm` opens a GUI approval, `allow` applies immediately. A settings approval is recorded and the GUI highlights the exact settings button.
+- AI operations highlight the exact registered object, not the whole page: e.g. an AI action request highlights `actions.item.reload-web`, then shows the same approval dialog as the human action button. `view.get` highlights its view region. Legacy commands highlight the matching region or the dock.
+- `events.wait cursor=<n> timeout_ms=<ms>` long-polls the shared event stream without blocking the GUI thread. A human or AI action wakes a waiting client. Events include `target_id`, `view` and `revision` when applicable.
+- `system.describe` now includes command `effect` and legacy markers; MCP exposes only `effect=read` commands, with typed argument schemas.
+
 - A desktop GUI with a **resizable bottom activity/command dock spanning the full window below both the sidebar and the workspace** (drag the sash). The dock height is remembered.
-- **English / 中文 are separate UI modes, not mixed together.** Set `"language": "en"` or `"zh"` in the config, use `--lang en|zh` for a single launch, or click the sidebar language button. The button saves the setting and asks for a restart to apply it.
+- **English / 中文 are separate UI modes (not side-by-side bilingual labels).** Set `"language": "en"` or `"zh"` in the config, use `--lang en|zh` for a single launch, or click the sidebar language button. The button saves the setting and asks for a restart to apply it. Some runtime/status strings in English mode are still Chinese; see limits.
 - When an external AI runs a read or action, the relevant GUI area (overview / metrics / files / actions, or the dock for activity queries) switches into view and is outlined with a yellow frame for the human. The human can see where the AI is looking or acting without reading a separate log first.
 - Human typed high-level commands in the dock: `help`, `overview.get`, `metrics.summary range=1h`, `processes.top by=memory limit=5`, `activity.list`.
 - A local authenticated JSON bridge (`127.0.0.1` + per-session random token) used by a separate CLI process. External tools do not need keyboard/mouse/screenshot control.
 - `samactl.py --json ...`: compact machine-readable commands for agents that can run a shell.
-- `samactl_mcp.py`: experimental MCP stdio adapter exposing the same read-only tools to MCP clients.
+- `samactl_mcp.py`: experimental MCP stdio adapter exposing only read-only commands (including `view.*` and `events.wait`) with typed input schemas.
 - Configured actions from the local target profile, shared by GUI buttons and `action.request`. In `confirm` mode a request becomes a GUI approval; denial supports clickable reasons plus free text, which is logged and visible to agents via `activity.list` / `changes.since`.
 - Live system overview, per-process sampling, local 1-hour charts, and read-only remote SFTP file preview.
 - Human GUI actions appear in the activity timeline; machine calls also appear there. This is the beginning of the shared event model.
@@ -111,16 +130,39 @@ You can still edit the file directly, or run `python samactl.py init` / use `exa
                         SSHBackend → generic Linux over OpenSSH (Paramiko)
 ```
 
-The command definitions live in `samassh/core.py`. The same logical operations are shown in the GUI, typed into the dock, and returned to machines. Reads are compact summaries by default (token-friendly); the verbose flag exposes selected timeseries points. The core has no `tkinter` import and can be tested or reused headlessly.
+The command definitions live in `samassh/core.py`; the semantic projections live in `samassh/views.py`. The GUI and machine clients share state, IDs and the `invoke` dispatcher. Reads are compact by default; `verbose=true` adds selected timeseries points. The core has no `tkinter` import and can be tested or reused headlessly.
+
+### Semantic views in practice
+
+```powershell
+samactl --json view.describe
+samactl --json view.get id=overview
+samactl --json view.get id=metrics range=1h
+samactl --json view.get id=files path=/srv/site
+samactl --json view.get id=actions
+samactl --json action.request id=reload-web
+samactl --json events.wait cursor=42 timeout_ms=5000
+```
+
+A view result has a `view` envelope (`id`, localized title, global `revision`), a `context` (params, connection, age fields), `regions`, `objects` and `controls`. Each object has a stable `id`, a `type`, semantic fields and `actions`; each affordance has `command`, `args`, `enabled` and a `reason` when disabled. The GUI registers the same IDs to highlight the exact object.
+
+```json
+{"id":"actions.item.reload-web","type":"action","label":"Reload web server","state":"available",
+ "actions":[{"id":"actions.item.reload-web.request","command":"action.request","args":{"id":"reload-web"},"enabled":true}]}
+```
+
+`view.get` is not "the human's current tab": AI can request any view independently. If `present` is true (default), the GUI follows to that view and highlights its region. Human current scroll position, hover state and modal pixel layout are intentionally not part of the semantic model. Human-only approval buttons remain human-only.
 
 ## Honest limits of this alpha
 
 - Not a finished product. It is a clean, generic starting point: no deployment recipes, rollback history, terminal tab, persistent server-side collector, or Windows-desktop automation yet.
-- `confirm` and `allow` apply to configured **actions only**. Arbitrary root terminal is intentionally not exposed to machine clients.
+- `confirm` and `allow` apply to configured **actions, settings updates and language changes**. Refreshing, connecting and opening the settings dialog are classified as safe; reading views/files is read-only. Arbitrary root terminal is still not exposed to machine clients.
 - Denial reasons currently: quick chips edit the text box (they do not send immediately); the exact text is recorded in the audit event. A structured machine-readable reason code list is a next step.
 - The local bridge reuses the already-unlocked GUI session. If the GUI is closed, `samactl` returns `bridge_unavailable`. This avoids storing the SSH passphrase. `bridge.json` holds a bearer token for the lifetime of the process (ACL/user-private app data, localhost only).
-- MCP adapter is experimental and only covers the read-only commands. It has been validated at the JSON-RPC method-shape level, not against every MCP client.
+- MCP adapter is experimental and only covers `effect=read` commands. Its tool list/schema and stdio handshake were tested locally, not against every MCP client.
 - GUI is still Tk. This alpha intentionally isolates the core so a TypeScript/WebView front-end can replace or sit beside it later without changing machine clients.
+- **Semantic views are a first slice, not total GUI/world parity.** The GUI still hand-builds its widgets and formats some values itself; it is not generated from the view payload yet. View-backed pages and IDs are covered for overview/metrics/files/actions/settings/guide, but settings-editor subdialogs and dialog-level buttons like Add/Edit/Delete action are not separate machine affordances yet (the whole settings object is editable with `settings.update`). A handful of older widget states and modal contents (passphrase input, approval note) remain human-only.
+- English mode still has some Chinese runtime/status text left; language is a setting and the two modes are not intentionally mixed side by side, but full string coverage is unfinished. Event long-poll covers activity/operation events; it does not push every 2-second metric sample individually.
 - Before publishing a release: add a proper license/notice audit, CI matrices, signed builds, config validation, upgrade migration, redaction rules and an independent security review. Do not commit `%APPDATA%` data, private keys or real host information.
 
 ## Development / packaged layout
@@ -145,7 +187,7 @@ MIT for this prototype. Before redistribution audit third-party dependency licen
 
 # SamaSSH（中文说明）
 
-**本地优先、为 AI 而生的操作台 — Alpha 0.1。**
+**本地优先、为 AI 而生的操作台 — Alpha 0.2（语义视图预览版）。**
 
 “Sama”在多种南岛语言中有“相同、一起、平等”之意。SamaSSH 的名字强调**平等访问同一组能力**：AI 不应只是人类工具的附属用户，人也不应只是替 AI 操作的人员。两者是同一份状态、同一组动作、同一条活动记录的平等使用者。
 
@@ -176,8 +218,21 @@ MIT for this prototype. Before redistribution audit third-party dependency licen
 
 ## 本 Alpha 的功能
 
+### 语义视图（0.2 新增）
+
+- `view.describe` 列出视图：`overview`、`metrics`、`files`、`actions`、`settings`、`guide`。
+- `view.get id=overview` 返回 `overview.metric.cpu`、`overview.service.nginx.service` 这类稳定对象 ID，以及值、单位、状态、数据年龄；它对应 GUI 卡片/服务的数据，不是截图或控件树。
+- 每个对象带自己的可执行 affordance；例如 `actions.item.reload-web` 的动作是 `action.request(id=reload-web)`。`global.refresh`、`sidebar.settings`、`sidebar.language`、`dock.clear` 等按钮也有稳定 ID。
+- `view.get id=settings` 暴露可编辑配置和字段对象；`settings.update`、`language.set` 与动作走同一权限策略。`confirm` 时 AI 的设置变更也会在 GUI 弹出批准窗口；`read_only` 拒绝；`allow` 直接应用。批准/拒绝按钮不会暴露给 AI。
+- `view.get id=actions` 的 `approvals` 列出待批准请求，但不给 AI “允许/拒绝”的动作——治理权仍属于人。
+- `view.get id=files path=/srv/site` 返回文件/目录对象与预览/打开 affordance，并把 Files 页面更新到同一路径。
+- `view.get id=metrics` 包含四个图表对象，以及 Metrics 页面底部显示的进程 Top 对象；`verbose=true` 才附带抽样的 points。
+- GUI 的导航、刷新、连接、设置、语言、文件打开/预览、动作请求、清空 dock 现在都走 `SamaSSHApp.invoke(name,args,actor)`，与 `samactl`/MCP 是同一 dispatcher。GUI 设置保存也走 `settings.update`。
+- AI 操作会按语义对象 ID 给具体控件加黄框：动作请求高亮对应 `actions.item.<id>`，设置更新高亮设置按钮，view.get 高亮对应 view 区域。旧命令尽量映射到对应区域/活动台。
+- `events.wait cursor=<n> timeout_ms=<ms>` 在 HTTP 线程长轮询共享事件流，不阻塞 GUI；人的操作也会唤醒等待的 AI。事件带 `target_id`、`view`、`revision`（适用时）。MCP 只暴露 `effect=read` 的命令，参数 schema 带 boolean/integer/string 类型。
+
 - 深灰三色 GUI；**底部可拖动调节高度的「活动与命令」面板横跨整个窗口**，位于侧栏和主工作区下方；高度会保存。
-- **中文和英文是两种独立界面语言，不再同屏混排。** 可在配置里设置 `"language": "en"` 或 `"zh"`，启动时加 `--lang en|zh`，或点侧栏的语言按钮。按钮会保存设置并提示重启后生效。
+- **中文和英文是两种独立界面语言（不是并排显示）。** 可在配置里设置 `"language": "en"` 或 `"zh"`，启动时加 `--lang en|zh`，或点侧栏的语言按钮。按钮会保存设置并提示重启后生效。英文模式仍有少量运行时/状态文本是中文，见限制。
 - 当外部 AI 执行读取或动作时，GUI 自动切到对应页面，并给对应区域加**黄色边框**提示；查询活动记录时高亮底部活动台。人和 AI 的操作同时出现在时间线。
 - 本地 `127.0.0.1` + 随机令牌的 JSON 桥接，复用已解锁的 GUI SSH 会话；`samactl.exe --json ...` 给能运行命令的 Agent 使用。
 - `samactl_mcp.py` 是实验性的 MCP stdio 适配器。
@@ -203,4 +258,6 @@ samactl.exe --json changes.since cursor=0
 
 ## Alpha 限制
 
-这是架构原型，不是完成品：尚无部署/回滚、终端页、远端常驻历史采集器或 Windows 桌面自动化；`confirm/allow` 仅作用于配置的动作，任意 root 终端默认不开放给机器接口；拒绝原因目前写在审计事件文本里，尚未拆成稳定的原因代码；MCP 只做了基础 JSON-RPC 形状测试。正式发布前还需要 CI、签名、依赖许可证审计和独立安全审查。许可证为 MIT（第三方依赖需另行核对声明）。
+这是架构原型，不是完成品：尚无部署/回滚、终端页、远端常驻历史采集器或 Windows 桌面自动化；任意 root 终端默认不开放给机器接口；拒绝原因目前写在审计事件文本里，尚未拆成稳定的原因代码。`confirm/allow` 现已覆盖配置动作、设置写入和语言修改；刷新、连接、打开设置对话框属于安全操作。MCP 的 stdio 握手、工具类型和只读边界已本地测试，但尚未逐一验证所有 MCP 客户端。
+
+**语义视图仍是第一版，不是完整 GUI/世界镜像。** GUI 仍手写控件并自行格式化一部分数值，还不是从 view 自动生成；设置子弹窗的“添加/编辑/删除动作”等按钮没有逐个成为独立机器 affordance（但整个设置对象可通过 `settings.update` 修改）；密码短语输入和审批备注等属于人机治理交互，不提供给 AI；英文模式仍有少量运行时中文文本；`events.wait` 长轮询覆盖操作事件，不会为每个 2 秒采样点单独推事件。正式发布前还需要 CI、签名、依赖许可证审计和独立安全审查。许可证为 MIT（第三方依赖需另行核对声明）。

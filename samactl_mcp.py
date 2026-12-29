@@ -18,6 +18,19 @@ def send(message: dict) -> None:
     sys.stdout.flush()
 
 
+def arg_schema(hint: str) -> dict:
+    hint = str(hint)
+    if hint in ("bool", "boolean"):
+        return {"type": "boolean"}
+    if hint in ("int", "integer") or ".." in hint:
+        return {"type": "integer"}
+    if hint.startswith("object"):
+        return {"type": "object"}
+    if "|" in hint and " " not in hint:
+        return {"type": "string", "enum": hint.split("|")}
+    return {"type": "string"}
+
+
 def main() -> int:
     client = BridgeClient()
     for line in sys.stdin:
@@ -41,9 +54,11 @@ def main() -> int:
                 continue
             tools = []
             for command in description.get("commands", []):
-                if command["name"] == "action.request":
+                # This adapter is read-only. Write/ui commands need the human-governed
+                # dialog or approval path and are intentionally not MCP tools here.
+                if command.get("effect") != "read":
                     continue
-                properties = {key: {"type": "string", "description": hint} for key, hint in command.get("args", {}).items()}
+                properties = {key: {**arg_schema(hint), "description": hint} for key, hint in command.get("args", {}).items()}
                 tools.append({"name": TOOL_PREFIX + command["name"].replace(".", "_"), "description": command["summary"],
                               "inputSchema": {"type": "object", "properties": properties, "additionalProperties": False}})
             result = {"tools": tools}

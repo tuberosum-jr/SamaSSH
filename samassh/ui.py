@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import posixpath
@@ -121,6 +122,9 @@ class SamaSSHApp:
         self.bridge_queue = MainThreadBridge(); self.bridge = LocalBridge(self.bridge_queue.dispatch)
         self.pending_serial = 0; self.approval_windows = {}
         self._highlight_job = None; self._highlighted_widget = None
+        self.widgets = {}
+        self.view_range = {"metrics": "1h"}
+        self.settings_dialog = None
         self.core = None
         self._configure(); self._build(); self._show("overview")
         localize_tree(self.root, self.lang)
@@ -168,6 +172,139 @@ class SamaSSHApp:
             if str(button.cget("state")) != "disabled": button.configure(bg=normal, fg=fg)
         button.bind("<Enter>", enter); button.bind("<Leave>", leave); return button
 
+    def _register(self, widget_id: str, widget) -> None:
+        """Register a stable semantic ID for exact GUI highlighting."""
+        self.widgets[widget_id] = widget
+
+    def _invoke_ui(self, name: str, args: dict | None = None):
+        """Human GUI controls go through the same dispatcher as AI attempts."""
+        try:
+            return self.invoke(name, args or {}, actor="你（GUI）")
+        except CommandFailure as exc:
+            self.core.log.add("你", name, "error", f"{exc.code}: {exc.message}")
+            self.status_var.set(f"{exc.code}: {exc.message}")
+            return exc.payload()
+
+    def invoke(self, name: str, args: dict | None = None, actor: str = "AI") -> dict:
+        """Single capability dispatcher for GUI buttons, dock commands and AI tools."""
+        args = dict(args or {})
+        is_ai = str(actor).upper().startswith("AI")
+        if name in ("files.list", "files.read") and not self.connected:
+            raise CommandFailure("not_connected", "Target is not connected.", "Connect first or call connection.connect.", True)
+        if name == "view.get":
+            view_id = str(args.get("id", "overview")).strip().lower()
+            if view_id == "metrics" and args.get("range"): self.view_range["metrics"] = str(args["range"])
+            result = self.core.execute(name, args, actor=actor)
+            self.core.record_user_read(name, result, actor)
+            if view_id in self.pages and (args.get("present", True)):
+                self._present_view(view_id)
+            if view_id == "files" and result.get("ready"):
+                self._apply_files_view(result)
+            if is_ai:
+                target = f"view.{view_id}" if f"view.{view_id}" in self.widgets else "sidebar.settings"
+                self._highlight_widget(target, 3.2)
+            return result
+        if name in ("files.list", "files.read"):
+            result = self.core.execute(name, args, actor=actor)
+            self.core.record_user_read(name, result, actor)
+            path = result.get("path", args.get("path", "/"))
+            if name == "files.list":
+                self.file_path.set(path); self._present_view("files"); self._files_loaded(result.get("entries", []), None)
+                if is_ai: self._highlight_widget("files.region.tree", 3.2)
+            else:
+                text = result.get("text", "")
+                self._dock_write(f"\n--- {path} · {result.get('bytes', 0)} bytes ---\n{text[:4000]}{'\\n…[truncated]' if len(text) > 4000 else ''}\n")
+                self._present_view("files")
+                if path in getattr(self, "file_rows", {}): self._highlight_widget(f"files.item.{path}", 3.2)
+                else: self._highlight_widget("files.region.tree", 3.2)
+            return result
+        if name in ("overview.get", "metrics.current", "metrics.summary", "processes.top", "actions.list", "activity.list", "changes.since"):
+            result = self.core.execute(name, args, actor=actor)
+            self.core.record_user_read(name, result, actor)
+            if is_ai:
+                mapping = {"overview.get": "view.overview", "metrics.current": "metrics.chart.cpu", "metrics.summary": "view.metrics", "processes.top": "metrics.region.processes",
+                           "actions.list": "view.actions", "activity.list": "activity.view", "changes.since": "activity.view"}
+                self._highlight_widget(mapping.get(name, "activity.view"), 3.2)
+            return result
+        if name == "system.describe":
+            return self.core.execute(name, args, actor=actor)
+        if name == "view.describe":
+            return self.core.execute(name, args, actor=actor)
+        if name == "events.wait":
+            return self.core.execute(name, args, actor=actor)
+        if name == "refresh":
+            if not self.connected: raise CommandFailure("not_connected", "Target is not connected.", "Connect first or call connection.connect.", True)
+            if is_ai: self._highlight_widget("global.refresh", 3.2)
+            self.refresh(actor)
+            return {"ok": True, "status": "refresh_requested", "revision": self.core.revision}
+        if name == "connection.connect":
+            if self.connected: return {"ok": True, "status": "already_connected"}
+            if self.connecting: return {"ok": True, "status": "connecting"}
+            if self.backend is None: raise CommandFailure("no_target", "No target configured.", "Call settings.open or use Target settings in the GUI.")
+            self._connect(None)
+            if is_ai: self._highlight_widget("sidebar.connect", 3.2)
+            return {"ok": True, "status": "connecting"}
+        if name == "settings.open":
+            self._open_settings(); self._highlight_widget("sidebar.settings", 3.2); return {"ok": True, "status": "opened"}
+        if name == "settings.update":
+            raw = args.get("config")
+            if not isinstance(raw, dict): raise CommandFailure("invalid_argument", "config must be an object read from view.get id=settings.", "Send the whole editable config object.")
+            try: new_config = AppConfig.from_dict(raw).normalized()
+            except ValueError as exc: raise CommandFailure("invalid_config", str(exc), "Read view.get id=settings again and fix the reported field.")
+            return self._request_settings(new_config, actor, is_ai)
+        if name == "language.set":
+            wanted = str(args.get("language", ""))
+            if wanted not in ("zh", "en"): raise CommandFailure("invalid_argument", "language must be zh or en.")
+            candidate = copy.deepcopy(self.config).normalized(); candidate.language = wanted
+            return self._request_settings(candidate, actor, is_ai, only_language=True)
+        if name == "ui.dock.clear":
+            self._clear_dock(); self.core.log.add(actor, name, "ok", "activity dock view cleared", target_id="activity.view", view="activity"); return {"ok": True}
+        if name == "action.request":
+            return self._request_action(str(args.get("id", "")), actor, None)
+        raise CommandFailure("unknown_command", f"Unknown command: {name}", "Call system.describe.")
+
+    def _request_settings(self, candidate: AppConfig, actor: str, is_ai: bool, only_language: bool = False):
+        if not is_ai:
+            old = self.config
+            self._apply_config_update(candidate, actor)
+            if only_language:
+                messagebox.showinfo("SamaSSH", "Language saved as English. Restart SamaSSH to apply." if candidate.language == "en" else "语言已设置为中文，请重新启动 SamaSSH 后生效。")
+            return {"ok": True, "status": "applied", "restart_required": candidate.language != self.lang or candidate.target != old.target or candidate.autonomy != old.autonomy}
+        if self.config.autonomy == "read_only":
+            raise CommandFailure("policy_read_only", "This target is read-only; configuration writes need confirm or allow.", "Ask the human to change policy in Target settings.")
+        if self.config.autonomy == "confirm":
+            self.pending_serial += 1; request_id = f"cfg-{self.pending_serial:04d}"
+            self.core.pending_approvals[request_id] = {"request_id": request_id, "action_id": "settings.update", "actor": actor}
+            self._highlight_widget("sidebar.settings", 30.0)
+            self.core.log.add(actor, "settings.update", "pending", f"settings change [{request_id}] awaits GUI approval", target_id="sidebar.settings", view="settings")
+            self.root.after(80, lambda: self._ask_settings_approval(candidate, actor, request_id, only_language))
+            return {"ok": True, "status": "pending_approval", "request_id": request_id, "hint": "Approve in SamaSSH GUI, then query events.wait or view.get id=settings."}
+        self._apply_config_update(candidate, actor)
+        self._highlight_widget("sidebar.settings", 3.2)
+        return {"ok": True, "status": "applied", "revision": self.core.revision}
+
+    def _ask_settings_approval(self, candidate, actor, request_id, only_language=False):
+        action = ActionSpec("settings.update", "Update SamaSSH settings", "Change saved local settings. Changes take effect after restart.", json.dumps({"autonomy": candidate.autonomy, "language": candidate.language, "target": candidate.target.name if candidate.target else None}, ensure_ascii=False), "confirm")
+        dialog = ApprovalDialog(self.root, action, actor, self.lang); self.root.wait_window(dialog)
+        allowed, note = dialog.result if dialog.result is not None else (False, "关闭窗口，未填写原因")
+        self.core.pending_approvals.pop(request_id, None)
+        if allowed:
+            self.core.log.add("你", "approval.granted", "ok", f"settings.update [{request_id}]"); self._apply_config_update(candidate, actor, request_id)
+        else:
+            self.core.log.add("你", "approval.denied", "denied", f"settings.update [{request_id}] · {note or '未说明原因'}", target_id="sidebar.settings", view="settings")
+
+    def _apply_config_update(self, candidate: AppConfig, actor: str, request_id: str = ""):
+        old = self.config
+        candidate.save(); self.config = candidate; self.core.config = candidate; self.core.touch()
+        self.lang_button.configure(text="Language: 中文" if candidate.language == "zh" else "Language: English")
+        self.target = candidate.target; self._render_actions()
+        changed = []
+        if candidate.target != old.target: changed.append("target")
+        if candidate.autonomy != old.autonomy: changed.append("autonomy")
+        if candidate.language != old.language: changed.append("language")
+        self.core.log.add(actor, "settings.update", "ok", "changed: " + (", ".join(changed) or "policy values") + " · restart to apply", target_id="sidebar.settings", view="settings")
+        self.status_var.set("设置已保存，重启 SamaSSH 后生效 / Saved; restart SamaSSH to apply")
+
     def _build(self):
         root = self.root; root.grid_rowconfigure(0, weight=1); root.grid_columnconfigure(0, weight=1)
         self.paned = tk.PanedWindow(root, orient="vertical", bg=BG, sashwidth=8, sashrelief="flat", bd=0)
@@ -179,15 +316,15 @@ class SamaSSHApp:
         tk.Label(brand, text="AI-NATIVE  ·  EQUAL ACCESS", bg=DEEP, fg=MUTED, font=(FONT, 7, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
         self.nav = {}
         for key, label in [("overview", "概览"), ("metrics", "监控"), ("files", "文件"), ("actions", "操作"), ("guide", "接口说明")]:
-            btn = tk.Button(side, text="    " + label, anchor="w", command=lambda k=key: self._show(k), bg=DEEP, fg=FG, activebackground=BG, activeforeground=FG,
+            btn = tk.Button(side, text="    " + label, anchor="w", command=lambda k=key: self._invoke_ui("view.get", {"id": k, "present": True}), bg=DEEP, fg=FG, activebackground=BG, activeforeground=FG,
                             bd=0, relief="flat", highlightthickness=0, font=(FONT, 12, "bold"), padx=14, pady=10, cursor="hand2")
-            btn.pack(fill="x", padx=10, pady=2); self.nav[key] = btn
+            btn.pack(fill="x", padx=10, pady=2); self.nav[key] = btn; self._register(f"sidebar.nav.{key}", btn)
         bottom = tk.Frame(side, bg=DEEP); bottom.pack(side="bottom", fill="x", padx=18, pady=16)
         tk.Label(bottom, textvariable=self.conn_var, bg=DEEP, fg=FG, font=BOLD, anchor="w").pack(fill="x")
         tk.Label(bottom, textvariable=self.host_var, bg=DEEP, fg=MUTED, font=SMALL, anchor="w").pack(fill="x", pady=(4, 10))
-        self.connect_btn = self.button(bottom, "连接 / 重试", self._start_connect, compact=True); self.connect_btn.pack(fill="x", pady=(0, 7))
-        self.button(bottom, "目标设置", self._settings, compact=True).pack(fill="x")
-        self.lang_button = self.button(bottom, "Language: 中文" if self.lang == "zh" else "Language: English", self._toggle_language, compact=True)
+        self.connect_btn = self.button(bottom, "连接 / 重试", lambda: self._invoke_ui("connection.connect", {}), compact=True); self.connect_btn.pack(fill="x", pady=(0, 7)); self._register("sidebar.connect", self.connect_btn)
+        self.settings_button = self.button(bottom, "目标设置", lambda: self._invoke_ui("settings.open", {}), compact=True); self.settings_button.pack(fill="x"); self._register("sidebar.settings", self.settings_button)
+        self.lang_button = self.button(bottom, "Language: 中文" if self.lang == "zh" else "Language: English", lambda: self._invoke_ui("language.set", {"language": "en" if self.config.language == "zh" else "zh"}), compact=True)
         self.lang_button.pack(fill="x", pady=(7, 0))
         tk.Label(bottom, text="AI 与 GUI 共享操作和活动记录", bg=DEEP, fg=MUTED, font=(FONT, 8), anchor="w", justify="left", wraplength=176).pack(fill="x", pady=(12, 0))
 
@@ -195,7 +332,7 @@ class SamaSSHApp:
         head = tk.Frame(main, bg=BG); head.grid(row=0, column=0, sticky="ew", padx=28, pady=(20, 12)); head.grid_columnconfigure(0, weight=1)
         tk.Label(head, textvariable=self.header_title, bg=BG, fg=FG, font=TITLE, anchor="w").grid(row=0, column=0, sticky="w")
         tk.Label(head, textvariable=self.header_sub, bg=BG, fg=MUTED, font=SMALL, anchor="w").grid(row=1, column=0, sticky="w", pady=(3, 0))
-        self.header_button = self.button(head, "刷新", self.refresh, compact=True); self.header_button.grid(row=0, column=1, rowspan=2, sticky="e")
+        self.header_button = self.button(head, "刷新", lambda: self._invoke_ui("refresh", {}), compact=True); self.header_button.grid(row=0, column=1, rowspan=2, sticky="e"); self._register("global.refresh", self.header_button)
 
         self.content = tk.Frame(main, bg=BG)
         self.content.grid(row=1, column=0, sticky="nsew", padx=28, pady=(0, 6))
@@ -203,7 +340,7 @@ class SamaSSHApp:
         self.content.grid_columnconfigure(0, weight=1)
         self.pages = {}
         for key in ("overview", "metrics", "files", "actions", "guide"):
-            frame = tk.Frame(self.content, bg=BG); frame.grid(row=0, column=0, sticky="nsew"); self.pages[key] = frame
+            frame = tk.Frame(self.content, bg=BG); frame.grid(row=0, column=0, sticky="nsew"); self.pages[key] = frame; self._register("view." + key, frame); self._register("sidebar.nav." + key, self.nav[key])
             self._build_page(key, frame)
         self.dock = self._build_dock(self.paned)
         self.paned.add(self.workspace, stretch="always")
@@ -217,11 +354,13 @@ class SamaSSHApp:
             row = tk.Frame(frame, bg=BG); row.pack(fill="x"); self.cards = {}
             for i, (name, label) in enumerate([("cpu", "CPU"), ("memory", "内存"), ("disk", "磁盘"), ("uptime", "运行时间")]):
                 card = tk.Frame(row, bg=DEEP, padx=16, pady=12); card.pack(side="left", fill="both", expand=True, padx=(0 if i == 0 else 8, 0))
+                self._register(f"overview.metric.{name}", card)
                 tk.Label(card, text=label, bg=DEEP, fg=MUTED, font=SMALL_BOLD, anchor="w").pack(fill="x")
                 value = tk.Label(card, text="—", bg=DEEP, fg=FG, font=(FONT, 21, "bold"), anchor="w"); value.pack(fill="x", pady=(1, 0)); detail = tk.Label(card, text="等待采样", bg=DEEP, fg=MUTED, font=SMALL, anchor="w"); detail.pack(fill="x")
                 self.cards[name] = (value, detail)
             tk.Label(frame, text="服务状态", bg=BG, fg=FG, font=(FONT, 11, "bold"), anchor="w").pack(fill="x", pady=(16, 7))
-            self.services_frame = tk.Frame(frame, bg=DEEP, padx=14, pady=7); self.services_frame.pack(fill="x"); self.service_labels = []
+            self.services_frame = tk.Frame(frame, bg=DEEP, padx=14, pady=7); self.services_frame.pack(fill="x"); self.service_labels = []; self._register("overview.region.services", self.services_frame)
+            self._register("overview.region.metrics", self.cards["cpu"][0].master.master)
             tk.Label(frame, text="Try the machine interface: type `system.describe` in the dock or run `samactl --json system.describe`.", bg=BG, fg=MUTED, font=SMALL, anchor="w").pack(fill="x", pady=(14, 0))
         elif key == "metrics":
             top = tk.Frame(frame, bg=BG); top.pack(fill="x", pady=(0, 7))
@@ -232,13 +371,18 @@ class SamaSSHApp:
                            LineChart(grid, "磁盘读写", "rate", [("disk_write", "写入", FG, None), ("disk_read", "读取", MUTED, (5, 4))], self.lang), LineChart(grid, "网络吞吐", "rate", [("net_tx", "发送", FG, None), ("net_rx", "接收", MUTED, (5, 4))], self.lang)]
             for i, chart in enumerate(self.charts):
                 chart.grid(row=i // 2, column=i % 2, sticky="nsew", padx=(0, 5) if i % 2 == 0 else (5, 0), pady=(0, 5) if i < 2 else (5, 0))
+            for cid, chart in zip(("metrics.chart.cpu", "metrics.chart.memory", "metrics.chart.disk_io", "metrics.chart.network"), self.charts): self._register(cid, chart)
+            self.process_label = tk.Label(frame, text="进程 Top —", bg=BG, fg=MUTED, font=SMALL, anchor="w")
+            self.process_label.pack(fill="x", pady=(4, 0)); self._register("metrics.region.processes", self.process_label)
         elif key == "files":
             bar = tk.Frame(frame, bg=BG); bar.pack(fill="x", pady=(0, 7)); self.file_path = tk.StringVar(value="/")
             self.file_entry = tk.Entry(bar, textvariable=self.file_path, bg=DEEP, fg=FG, insertbackground=FG, relief="flat", highlightthickness=1, highlightbackground=DEEP, highlightcolor=FG, font=("Consolas", 10))
             self.file_entry.pack(side="left", fill="x", expand=True, ipady=6); self.file_entry.bind("<Return>", lambda _e: self._load_files())
-            self.button(bar, "打开", self._load_files, compact=True).pack(side="left", padx=(6, 0)); self.button(bar, "上一级", self._file_up, compact=True).pack(side="left", padx=(6, 0))
+            open_btn = self.button(bar, "打开", self._load_files, compact=True); open_btn.pack(side="left", padx=(6, 0)); self._register("files.open", open_btn)
+            up_btn = self.button(bar, "上一级", self._file_up, compact=True); up_btn.pack(side="left", padx=(6, 0)); self._register("files.up", up_btn)
             box = tk.Frame(frame, bg=DEEP); box.pack(fill="both", expand=True); box.grid_rowconfigure(0, weight=1); box.grid_columnconfigure(0, weight=1)
             self.file_tree = ttk.Treeview(box, columns=("name", "size"), show="headings", height=8); self.file_tree.heading("name", text="名称", anchor="w"); self.file_tree.heading("size", text="大小", anchor="e"); self.file_tree.column("name", width=280, anchor="w"); self.file_tree.column("size", width=100, anchor="e"); self.file_tree.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
+            self._register("files.region.tree", box); self._register("files.path", self.file_entry)
             scroll = ttk.Scrollbar(box, orient="vertical", command=self.file_tree.yview); scroll.grid(row=0, column=1, sticky="ns"); self.file_tree.configure(yscrollcommand=scroll.set); self.file_tree.bind("<Double-1>", self._file_open)
             self.file_info = tk.StringVar(value="只读预览。双击目录进入，双击文本文件查看（最多 258 KB）。")
             tk.Label(frame, textvariable=self.file_info, bg=BG, fg=MUTED, font=SMALL, anchor="w").pack(fill="x", pady=(6, 0))
@@ -248,15 +392,17 @@ class SamaSSHApp:
         else:
             self.guide_text = tk.Text(frame, bg=DEEP, fg=FG, relief="flat", bd=0, highlightthickness=0, font=("Consolas", 10), wrap="word", padx=14, pady=12)
             self.guide_text.pack(fill="both", expand=True); self._set_readonly(self.guide_text, "在底部活动台或命令行运行 system.describe 查看命令目录。\n\n外部 AI 可用：\n  samactl.py --json system.describe\n  samactl.py --json overview.get\n  samactl.py --json metrics.summary range=1h\n  samactl.py --json processes.top by=memory limit=5\n  samactl.py --json changes.since cursor=0\n\n或把 samactl_mcp.py 注册为 MCP stdio server。\n所有外部调用使用本机随机令牌，只监听 127.0.0.1，并由当前已解锁的 GUI 会话执行。\n")
+            self._register("guide.commands", self.guide_text); self._register("guide.views", self.guide_text)
 
     def _build_dock(self, parent):
         dock = tk.Frame(parent, bg=DEEP)
         head = tk.Frame(dock, bg=DEEP); head.pack(fill="x", padx=12, pady=(7, 3))
         tk.Label(head, text="活动与命令", bg=DEEP, fg=FG, font=BOLD).pack(side="left")
         tk.Label(head, text="  · 拖动分隔条调高度 · AI 与你的操作共用这条时间线", bg=DEEP, fg=MUTED, font=SMALL).pack(side="left")
-        self.button(head, "清空视图", self._clear_dock, compact=True).pack(side="right")
+        clear_btn = self.button(head, "清空视图", lambda: self._invoke_ui("ui.dock.clear", {}), compact=True); clear_btn.pack(side="right"); self._register("dock.clear", clear_btn); self._register("activity.view", dock)
         self.dock_text = tk.Text(dock, bg=DEEP, fg=FG, insertbackground=FG, relief="flat", bd=0, highlightthickness=0, font=("Consolas", 9), wrap="word", height=6, padx=12, pady=4)
         self.dock_text.pack(fill="both", expand=True); self.dock_text.configure(state="disabled")
+        self._register("activity.text", self.dock_text)
         row = tk.Frame(dock, bg=DEEP); row.pack(fill="x", padx=10, pady=(0, 8))
         tk.Label(row, text="›", bg=DEEP, fg=FG, font=("Consolas", 12, "bold"), padx=5).pack(side="left")
         self.command_entry = tk.Entry(row, bg=DEEP, fg=FG, insertbackground=FG, relief="flat", highlightthickness=1, highlightbackground=DEEP, highlightcolor=FG, font=("Consolas", 11))
@@ -305,6 +451,14 @@ class SamaSSHApp:
     # ---------- lifecycle / data ----------
     def _new_runtime(self):
         self.core = SamaSSHCore(self.config, self.backend, self.history); self.core.log.listeners.append(self._on_activity)
+        self.core.pending_approvals = {}
+        self.bridge_queue.fast_handler = self._fast_bridge
+
+    def _fast_bridge(self, name: str, args: dict) -> dict:
+        try:
+            return self.core.execute(name, args, actor="AI")
+        except CommandFailure as exc:
+            return exc.payload()
 
     def _set_connected(self):
         self.connected = True; self.connecting = False; self.conn_var.set("● 已连接" + (" · 演示" if self.demo else "")); self.host_var.set(self.target_text)
@@ -331,14 +485,16 @@ class SamaSSHApp:
                 dialog = PassphraseDialog(self.root, self.target, self.lang); self.root.wait_window(dialog)
                 if dialog.result:
                     self.connecting = False; self._connect(dialog.result); return
-            self.conn_var.set("○ 连接失败"); self.status_var.set(str(exc)); self.core.log.add("system", "connection.failed", "error", str(exc))
+            self.conn_var.set("○ 连接失败"); self.status_var.set(str(exc)); self.connect_btn.configure(state="normal")
+            self.core.set_connected(False); self.core.log.add("system", "connection.failed", "error", str(exc), target_id="sidebar.connect", view="overview")
             return
         self.connected = True; self.conn_var.set("● 已连接" + (" · 演示" if self.demo else "")); self.host_var.set(self.target_text)
-        self.status_var.set("连接成功"); self.core.log.add("system", "connection.opened", "ok", f"connected to {self.host_var.get()}")
+        self.status_var.set("连接成功"); self.core.set_connected(True)
+        self.connect_btn.configure(state="disabled"); self.core.log.add("system", "connection.opened", "ok", f"connected to {self.host_var.get()}", target_id="sidebar.connect", view="overview")
         self.refresh()
-    def refresh(self):
+    def refresh(self, actor="system"):
         if not self.connected: return
-        self.core.log.add("system", "refresh.requested", "info", "GUI refreshed overview")
+        self.core.log.add(actor, "refresh.requested", "info", "requested fresh overview and metrics", target_id="global.refresh", view="overview")
         self._poll_snapshot(); self._poll_overview()
 
     def _poll_overview(self):
@@ -373,6 +529,7 @@ class SamaSSHApp:
         for child in self.services_frame.winfo_children(): child.destroy()
         for unit, state in self.overview.get("services", {}).items():
             row = tk.Frame(self.services_frame, bg=DEEP); row.pack(fill="x", pady=4)
+            self._register(f"overview.service.{unit}", row)
             tk.Label(row, text="●" if state == "active" else "○", bg=DEEP, fg=FG if state == "active" else FAINT, font=(FONT, 10), width=2, anchor="w").pack(side="left")
             tk.Label(row, text=unit, bg=DEEP, fg=FG, font=BOLD, anchor="w").pack(side="left"); tk.Label(row, text=state, bg=DEEP, fg=MUTED if state != "active" else FG, font=SMALL, anchor="e").pack(side="right")
 
@@ -387,9 +544,20 @@ class SamaSSHApp:
 
     def _update_charts(self):
         if not hasattr(self, "charts"): return
-        points = self.history.query(1.0)
-        for chart in self.charts: chart.set_data(points, 1.0)
+        rng = self.view_range.get("metrics", "1h"); hours = {"1h": 1.0, "6h": 6.0, "24h": 24.0, "7d": 168.0}.get(rng, 1.0)
+        points = self.history.query(hours)
+        for chart in self.charts: chart.set_data(points, hours)
         self.chart_count.set(f"本机 {self.history.count()} 条")
+        self._update_process_summary()
+
+    def _update_process_summary(self):
+        if not hasattr(self, "process_label") or not self.connected or self.core is None: return
+        try:
+            rows = self.core.execute("processes.top", {"by": "memory", "limit": 5}).get("rows", [])
+        except CommandFailure:
+            return
+        text = "  ·  ".join(f"{r['name']} {fmt_bytes(r['rss_bytes'])}" for r in rows)
+        self.process_label.configure(text=("进程 Top " if self.lang == "zh" else "Top processes ") + (text or "—"))
 
     def _tick(self):
         if self.closing: return
@@ -410,33 +578,50 @@ class SamaSSHApp:
         if key == "actions": self._render_actions()
         if key == "files" and self.connected and not self.file_tree.get_children(): self._load_files()
 
-    # ---------- yellow AI activity cue ----------
+    # ---------- semantic view presentation / exact yellow AI cue ----------
+    def _present_view(self, view_id: str):
+        if view_id in self.pages and self.active != view_id:
+            self._show(view_id)
+
     def _clear_ai_highlight(self):
         self._highlight_job = None
         widget = self._highlighted_widget
         if widget is not None:
             try: widget.configure(highlightthickness=0)
             except tk.TclError: pass
+        if getattr(self, "_tree_highlight", None):
+            try:
+                self.file_tree.selection_remove(self._tree_highlight); self.file_tree.tag_remove("ai_focus", self._tree_highlight)
+            except tk.TclError: pass
+            self._tree_highlight = None
         self._highlighted_widget = None
 
-    def _highlight_ai(self, name: str, seconds: float = 3.2):
-        """Make an external AI's operation visible in the same place a human would use."""
-        targets = {"overview.get": self.pages["overview"], "metrics.current": self.pages["metrics"],
-                   "metrics.summary": self.pages["metrics"], "processes.top": self.pages["metrics"],
-                   "files.list": self.pages["files"], "files.read": self.pages["files"],
-                   "actions.list": self.pages["actions"], "action.request": self.pages["actions"]}
-        page = {"overview.get": "overview", "metrics.current": "metrics", "metrics.summary": "metrics", "processes.top": "metrics",
-                "files.list": "files", "files.read": "files", "actions.list": "actions", "action.request": "actions"}.get(name)
-        widget = targets.get(name, self.dock if name in ("activity.list", "changes.since") else None)
-        if widget is None: return
-        if page and self.active != page: self._show(page)
+    def _highlight_widget(self, target_id: str, seconds: float = 3.2):
+        """Highlight the exact GUI object named by a semantic view, not just a page."""
+        if target_id.startswith("view."):
+            page = target_id[5:]
+            if page in self.pages: self._present_view(page)
+        else:
+            for prefix in ("overview", "metrics", "files", "actions", "guide"):
+                if target_id.startswith(prefix + ".") and prefix in self.pages:
+                    self._present_view(prefix); break
+        if target_id.startswith("files.item.") and hasattr(self, "file_tree"):
+            path = target_id[len("files.item."):]
+            if self.file_tree.exists(path):
+                self._present_view("files"); self.file_tree.see(path); self.file_tree.selection_set(path)
+                self.file_tree.tag_configure("ai_focus", background="#6c5a16", foreground=FG); self.file_tree.tag_add("ai_focus", path)
+                self._tree_highlight = path
+            target_widget = self.widgets.get("files.region.tree")
+        else:
+            target_widget = self.widgets.get(target_id)
+        if target_widget is None: return
         if self._highlight_job is not None:
             try: self.root.after_cancel(self._highlight_job)
             except Exception: pass
         self._clear_ai_highlight()
         try:
-            widget.configure(highlightthickness=4, highlightbackground=YELLOW, highlightcolor=YELLOW)
-            self._highlighted_widget = widget
+            target_widget.configure(highlightthickness=4, highlightbackground=YELLOW, highlightcolor=YELLOW)
+            self._highlighted_widget = target_widget
             self._highlight_job = self.root.after(max(300, int(seconds * 1000)), self._clear_ai_highlight)
         except tk.TclError:
             pass
@@ -456,13 +641,13 @@ class SamaSSHApp:
             if "=" not in token:
                 self._dock_write(("Arguments must be key=value\n" if self.lang == EN else "参数应写成 key=value\n")); return "break"
             key, value = token.split("=", 1); lower = value.lower()
-            args[key] = True if lower == "true" else False if lower == "false" else int(value) if value.lstrip("-").isdigit() else value
-        try:
-            if name == "action.request":
-                result = self._request_action(str(args.get("id", "")), "你", request_id=None)
+            if value.startswith(("{", "[")):
+                try: args[key] = json.loads(value)
+                except ValueError: args[key] = value
             else:
-                result = self.core.execute(name, args, actor="你")
-                self.core.record_user_read(name, result, "你")
+                args[key] = True if lower == "true" else False if lower == "false" else int(value) if value.lstrip("-").isdigit() else value
+        try:
+            result = self.invoke(name, args, actor="你")
         except CommandFailure as exc:
             result = exc.payload(); self.core.log.add("你", name, "error", f"{exc.code}: {exc.message}")
         except Exception as exc:
@@ -487,13 +672,15 @@ class SamaSSHApp:
             tk.Label(self.actions_holder, text="配置里还没有 actions。请在 config.json 的 actions 中声明。", bg=BG, fg=MUTED, font=BODY, anchor="w").pack(fill="x"); return
         for action in self.config.actions:
             card = tk.Frame(self.actions_holder, bg=DEEP, padx=16, pady=12); card.pack(fill="x", pady=(0, 8))
+            self._register(f"actions.item.{action.id}", card)
             top = tk.Frame(card, bg=DEEP); top.pack(fill="x")
             tk.Label(top, text=action.title, bg=DEEP, fg=FG, font=BOLD, anchor="w").pack(side="left")
             tk.Label(top, text=f"{action.id}  ·  {action.risk}", bg=DEEP, fg=MUTED, font=SMALL).pack(side="right")
             tk.Label(card, text=action.description, bg=DEEP, fg=MUTED, font=SMALL, anchor="w", justify="left", wraplength=850).pack(fill="x", pady=(3, 3))
             line = tk.Frame(card, bg=DEEP); line.pack(fill="x")
             tk.Label(line, text="$ " + action.command, bg=DEEP, fg=FG, font=("Consolas", 10), anchor="w").pack(side="left")
-            self.button(line, "请求执行", lambda a=action: self._request_action(a.id, "你（GUI）", None), compact=True).pack(side="right")
+            request_btn = self.button(line, "请求执行", lambda a=action: self._invoke_ui("action.request", {"id": a.id}), compact=True)
+            request_btn.pack(side="right"); self._register(f"actions.item.{action.id}.request", request_btn)
 
     def _request_action(self, action_id: str, actor: str, request_id=None) -> dict:
         action = next((a for a in self.config.actions if a.id == action_id), None)
@@ -501,52 +688,57 @@ class SamaSSHApp:
         if self.config.autonomy == "read_only" and action.risk != "read_only":
             raise CommandFailure("policy_read_only", "This target is read-only.", "Change autonomy only in local config.")
         if not self.connected: raise CommandFailure("not_connected", "Target is not connected.", "Connect in the GUI first.")
+        is_ai = str(actor).upper().startswith("AI")
         self.pending_serial += 1; request_id = request_id or f"req-{self.pending_serial:04d}"
-        if actor == "AI":
-            self._highlight_ai("action.request", 30.0)
+        if is_ai:
+            self._present_view("actions"); self._highlight_widget(f"actions.item.{action.id}", 30.0)
         if action.risk == "read_only" or self.config.autonomy == "allow":
-            self.core.log.add(actor, "action.request", "accepted", f"{action.title} [{request_id}] · {self.config.autonomy}")
+            self.core.log.add(actor, "action.request", "accepted", f"{action.title} [{request_id}] · {self.config.autonomy}", target_id=f"actions.item.{action.id}", view="actions")
             self._execute_action(action, actor, request_id); return {"ok": True, "status": "accepted", "request_id": request_id, "action_id": action.id}
-        self.core.log.add(actor, "action.request", "pending", f"{action.title} [{request_id}] · waiting for GUI approval")
+        self.core.pending_approvals[request_id] = {"request_id": request_id, "action_id": action.id, "actor": actor}
+        self.core.log.add(actor, "action.request", "pending", f"{action.title} [{request_id}] · waiting for GUI approval", target_id=f"actions.item.{action.id}", view="actions")
         self.root.after(80, lambda: self._ask_approval(action, actor, request_id)); return {"ok": True, "status": "pending_approval", "request_id": request_id, "action_id": action.id, "hint": "Approve in SamaSSH GUI, then query changes.since for the result."}
 
     def _ask_approval(self, action, actor, request_id):
+        if str(actor).upper().startswith("AI"): self._highlight_widget(f"actions.item.{action.id}", 30.0)
         dialog = ApprovalDialog(self.root, action, actor, self.lang); self.root.wait_window(dialog)
         allowed, note = dialog.result if dialog.result is not None else (False, "关闭窗口，未填写原因")
+        self.core.pending_approvals.pop(request_id, None)
         if allowed:
-            self.core.log.add("你", "approval.granted", "ok", f"{action.title} [{request_id}]"); self._execute_action(action, actor, request_id)
+            self.core.log.add("你", "approval.granted", "ok", f"{action.title} [{request_id}]", target_id=f"actions.item.{action.id}", view="actions"); self._execute_action(action, actor, request_id)
         else:
-            self.core.log.add("你", "approval.denied", "denied", f"{action.title} [{request_id}] · {note or '未说明原因'}")
+            self.core.log.add("你", "approval.denied", "denied", f"{action.title} [{request_id}] · {note or '未说明原因'}", target_id=f"actions.item.{action.id}", view="actions")
 
     def _execute_action(self, action, actor, request_id):
-        self.core.log.add("system", "action.started", "started", f"{action.title} [{request_id}] by {actor}")
+        target = f"actions.item.{action.id}"; self.core.log.add("system", "action.started", "started", f"{action.title} [{request_id}] by {actor}", target_id=target, view="actions")
         def done(result, exc):
             if exc is not None:
-                self.core.log.add("system", "action.finished", "error", f"{action.title} [{request_id}] · {exc}"); return
+                self.core.log.add("system", "action.finished", "error", f"{action.title} [{request_id}] · {exc}", target_id=target, view="actions"); return
             code = result.get("exit_code", -1); status = "ok" if code == 0 else "error"
             detail = (result.get("stdout", "") + result.get("stderr", ""))[-1200:].replace("\n", " ")
-            self.core.log.add("system", "action.finished", status, f"{action.title} [{request_id}] · exit={code} · {result.get('duration_s', 0)}s", detail)
+            self.core.log.add("system", "action.finished", status, f"{action.title} [{request_id}] · exit={code} · {result.get('duration_s', 0)}s", detail, target_id=target, view="actions")
+            if str(actor).upper().startswith("AI"): self._highlight_widget(target, 3.2)
         self._submit(lambda: self.backend.run_action(action), done)
 
     def _bridge_handler(self, name: str, args: dict):
-        if not self.connected and name not in ("system.describe", "activity.list", "changes.since"):
-            raise CommandFailure("not_connected", "Target is not connected.", "Connect in the GUI first.", True)
-        if name == "action.request":
-            return self._request_action(str(args.get("id", "")), "AI", request_id=None)
         try:
-            result = self.core.execute(name, args, actor="AI")
+            return self.invoke(name, args, actor="AI")
         except CommandFailure as exc:
             self.core.log.add("AI", name, "error", f"{exc.code}: {exc.message}"); raise
-        self.core.record_user_read(name, result, "AI")
-        self._highlight_ai(name)
-        return result
 
     # ---------- files ----------
     def _load_files(self):
-        if not self.connected or self.backend is None: self.status_var.set("尚未连接目标"); return
         path = self.file_path.get().strip() or "/"
         if not path.startswith("/"): self.status_var.set("路径必须以 / 开头 / Path must begin with /"); return
-        self._submit(lambda: self.backend.list_dir(path), self._files_loaded)
+        return self._invoke_ui("files.list", {"path": path, "present": True})
+
+    def _apply_files_view(self, view):
+        path = view.get("context", {}).get("params", {}).get("path", "/")
+        self.file_path.set(path)
+        entries = []
+        for obj in view.get("objects", []):
+            entries.append({"name": obj["label"], "path": obj["path"], "is_dir": obj["type"] == "directory", "size": obj.get("size_bytes", 0), "mtime": obj.get("mtime", 0)})
+        self._files_loaded(entries, None)
 
     def _files_loaded(self, entries, exc):
         if exc is not None: self.status_var.set(f"读取目录失败：{exc}"); return
@@ -556,7 +748,8 @@ class SamaSSHApp:
         self.file_info.set(f"{len(entries)} 项 · {self.file_path.get()} · 只读")
 
     def _file_up(self):
-        current = self.file_path.get().strip().rstrip("/") or "/"; self.file_path.set(posixpath.dirname(current) or "/"); self._load_files()
+        current = self.file_path.get().strip().rstrip("/") or "/"; parent = posixpath.dirname(current) or "/"
+        return self._invoke_ui("files.list", {"path": parent, "present": True})
 
     def _file_open(self, _event=None):
         selection = self.file_tree.selection()
@@ -564,9 +757,9 @@ class SamaSSHApp:
         item = getattr(self, "file_rows", {}).get(selection[0])
         if not item: return
         if item["is_dir"]:
-            self.file_path.set(item["path"]); self._load_files()
+            self._invoke_ui("files.list", {"path": item["path"], "present": True})
         elif self.connected:
-            self._submit(lambda: self.backend.read_file(item["path"]), lambda data, exc: self._file_preview(item["path"], data, exc))
+            self._invoke_ui("files.read", {"path": item["path"]})
 
     def _file_preview(self, path, data, exc):
         if exc is not None: self.file_info.set(f"读取失败：{exc}"); return
@@ -576,26 +769,27 @@ class SamaSSHApp:
 
     # ---------- target config help / shutdown ----------
     def _toggle_language(self):
-        self.config.language = "en" if self.config.language == "zh" else "zh"
-        try: self.config.save()
-        except OSError as exc: self.status_var.set(str(exc))
-        self.lang_button.configure(text="Language: 中文" if self.config.language == "zh" else "Language: English")
-        if self.config.language == "en":
-            messagebox.showinfo("SamaSSH", "Language saved as English. Restart SamaSSH to apply.")
-        else:
-            messagebox.showinfo("SamaSSH", "语言已设置为中文，请重新启动 SamaSSH 后生效。")
+        return self._invoke_ui("language.set", {"language": "en" if self.config.language == "zh" else "zh"})
 
     def _settings(self):
-        SettingsDialog(self.root, self.config, self.lang, self._settings_saved)
+        return self._invoke_ui("settings.open", {})
+
+    def _open_settings(self):
+        if self.settings_dialog is not None:
+            try:
+                if self.settings_dialog.winfo_exists():
+                    self.settings_dialog.lift(); self.settings_dialog.focus_force(); return
+            except tk.TclError:
+                pass
+        self.settings_dialog = SettingsDialog(self.root, self.config, self.lang, self._settings_saved)
 
     def _settings_saved(self, new_config):
-        restarted = (new_config.target != self.config.target or new_config.autonomy != self.config.autonomy or new_config.language != self.config.language)
-        self.config = new_config
-        self._render_actions()
-        if restarted:
-            self.status_var.set("设置已保存，重启 SamaSSH 后生效 / Saved; restart SamaSSH to apply")
-        else:
-            self.status_var.set("设置已保存 / Settings saved")
+        from dataclasses import asdict
+        try:
+            self.invoke("settings.update", {"config": asdict(new_config)}, actor="你（GUI）")
+            self._render_actions(); return True
+        except CommandFailure as exc:
+            messagebox.showerror("SamaSSH", exc.message); return False
 
     def close(self):
         if self.closing: return

@@ -11,6 +11,11 @@ from samassh.core import CommandFailure
 
 
 def parse_value(text: str):
+    if text[:1] in ("{", "["):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
     lower = text.lower()
     if lower == "true":
         return True

@@ -109,28 +109,63 @@ class AppConfig:
         return self
 
     @classmethod
+    def from_dict(cls, raw) -> "AppConfig":
+        if not isinstance(raw, dict):
+            raise ValueError("config must be a JSON object")
+        target_raw = raw.get("target")
+        target = None
+        if target_raw is not None:
+            if not isinstance(target_raw, dict):
+                raise ValueError("target must be an object or null")
+            allowed = {key: target_raw[key] for key in ("name", "host", "port", "username", "key_path", "services") if key in target_raw}
+            try:
+                target = Target(**allowed)
+            except TypeError as exc:
+                raise ValueError(f"invalid target field: {exc}") from exc
+            if not isinstance(target.services, list):
+                raise ValueError("target.services must be a list")
+            try:
+                target.port = int(target.port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("target.port must be an integer") from exc
+            if target.host and not target.valid():
+                raise ValueError("target needs name, host, username and a port in 1..65535")
+        actions = []
+        for item in raw.get("actions", []) if isinstance(raw, dict) else []:
+            if not isinstance(item, dict):
+                raise ValueError("each action must be an object")
+            try:
+                action = ActionSpec(**{key: item[key] for key in ("id", "title", "description", "command", "risk") if key in item})
+            except TypeError as exc:
+                raise ValueError(f"invalid action field: {exc}") from exc
+            if not action.valid():
+                raise ValueError("each action needs id, title and command")
+            if action.risk not in ("confirm", "read_only"):
+                raise ValueError("action risk must be confirm or read_only")
+            actions.append(action)
+        if len({a.id for a in actions}) != len(actions):
+            raise ValueError("action ids must be unique")
+        autonomy = raw.get("autonomy", "confirm"); language = raw.get("language", "zh")
+        if autonomy not in ("read_only", "confirm", "allow"):
+            raise ValueError("autonomy must be read_only, confirm or allow")
+        if language not in ("zh", "en"):
+            raise ValueError("language must be zh or en")
+        try:
+            dock_height = int(raw.get("dock_height", 190))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("dock_height must be an integer") from exc
+        return cls(target=target, actions=actions, autonomy=autonomy, language=language, dock_height=dock_height).normalized()
+
+    @classmethod
     def load(cls) -> "AppConfig":
         try:
             raw = json.loads(config_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return cls()
-        target_raw = raw.get("target") if isinstance(raw, dict) else None
-        target = None
-        if isinstance(target_raw, dict):
-            allowed = {key: target_raw[key] for key in ("name", "host", "port", "username", "key_path", "services") if key in target_raw}
-            try:
-                target = Target(**allowed)
-            except TypeError:
-                target = None
-        actions = []
-        for item in raw.get("actions", []) if isinstance(raw, dict) else []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                actions.append(ActionSpec(**{key: item[key] for key in ("id", "title", "description", "command", "risk") if key in item}))
-            except TypeError:
-                pass
-        return cls(target=target, actions=actions, autonomy=raw.get("autonomy", "confirm"), language=raw.get("language", "zh"), dock_height=raw.get("dock_height", 190)).normalized()
+        try:
+            return cls.from_dict(raw)
+        except ValueError:
+            return cls()
 
     def save(self) -> Path:
         path = config_path()

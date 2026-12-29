@@ -251,10 +251,12 @@ class SettingsDialog(tk.Toplevel):
         self.config_copy.autonomy = self.policy_var.get()
         self.config_copy.language = "zh" if self.language_var.get() == "中文" else "en"
         self.config_copy.normalized()
-        try: self.config_copy.save()
-        except OSError as exc:
-            messagebox.showerror(self._t("保存失败", "Save failed"), str(exc), parent=self); return
         self.result = self.config_copy
-        if self.on_save: self.on_save(self.config_copy)
+        if self.on_save:
+            try:
+                accepted = self.on_save(self.config_copy)
+            except Exception as exc:
+                messagebox.showerror(self._t("保存失败", "Save failed"), str(exc), parent=self); return
+            if accepted is False: return
         messagebox.showinfo(self._t("已保存", "Saved"), self._t("配置已保存。连接、权限或语言变更需要重启 SamaSSH 后生效。", "Settings saved. Restart SamaSSH for connection, policy or language changes to take effect."), parent=self)
         self.destroy()

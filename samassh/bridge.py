@@ -18,8 +18,12 @@ class MainThreadBridge:
 
     def __init__(self):
         self.requests: queue.Queue = queue.Queue()
+        self.fast_handler = None
 
     def dispatch(self, name: str, args: dict) -> dict:
+        # Long-poll must not block the Tk thread: events can be produced by the GUI.
+        if name == "events.wait" and self.fast_handler is not None:
+            return self.fast_handler(name, args)
         slot = {"event": threading.Event(), "result": None}
         self.requests.put((name, args, slot))
         if not slot["event"].wait(12):
@@ -149,7 +153,7 @@ class BridgeClient:
         request = urllib.request.Request(f"http://127.0.0.1:{info['port']}/v1/command", data=data, method="POST",
                                          headers={"Content-Type": "application/json", "Authorization": "Bearer " + info["token"]})
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with urllib.request.urlopen(request, timeout=40) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
