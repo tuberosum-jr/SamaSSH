@@ -21,6 +21,7 @@ from .core import COMMANDS, CommandFailure, SamaSSHCore
 from .history_store import HistoryStore
 from .i18n import EN, localize_tree, tr
 from .metrics import derive_metrics
+from .settings_diff import build_settings_diff, format_settings_diff, settings_diff_summary
 from .settings_ui import SettingsDialog
 from .ssh_backend import BackendError, PassphraseRequired, SSHBackend
 
@@ -99,6 +100,94 @@ class ApprovalDialog(tk.Toplevel):
         self.grab_set(); self.focus_set()
 
     def allow(self):
+        self.result = (True, ""); self.destroy()
+
+    def deny(self):
+        self.result = (False, self.note.get().strip()); self.destroy()
+
+
+class SettingsApprovalDialog(tk.Toplevel):
+    """Approval for settings.update: full structured diff, never a hidden summary."""
+
+    def __init__(self, parent, actor: str, request_id: str, diff: dict, language="zh"):
+        super().__init__(parent)
+        self.result = None
+        self.diff = diff
+        self.lang = language
+        self.title("批准设置更改" if language != EN else "Approve settings changes")
+        self.configure(bg=BG); self.resizable(False, False); self.transient(parent)
+        frame = tk.Frame(self, bg=BG, padx=24, pady=20); frame.pack(fill="both", expand=True)
+
+        tk.Label(frame, text="批准设置更改" if language != EN else "Approve settings changes",
+                 bg=BG, fg=FG, font=(FONT, 16, "bold"), anchor="w").pack(fill="x")
+        tk.Label(frame, text=f"请求者：{actor}   ·   设置请求：{request_id}" if language != EN else f"Requester: {actor}   ·   Settings request: {request_id}",
+                 bg=BG, fg=MUTED, font=SMALL, anchor="w").pack(fill="x", pady=(4, 10))
+
+        risky = bool(diff["high_risk_reasons"])
+        if risky:
+            tk.Label(frame, text="⚠ 高风险：下方有新增/修改的命令或权限放宽，请完整阅读。" if language != EN else "⚠ High risk: added or changed commands, or a policy widening, are shown in full below.",
+                     bg=DEEP, fg=YELLOW, font=SMALL_BOLD, anchor="w", justify="left", padx=12, pady=9, wraplength=820).pack(fill="x", pady=(0, 10))
+
+        self.diff_text = format_settings_diff(diff, language)
+        text_box = tk.Frame(frame, bg=DEEP); text_box.pack(fill="both", expand=True)
+        self.details = tk.Text(text_box, bg=DEEP, fg=FG, insertbackground=FG, relief="flat", bd=0,
+                               highlightthickness=0, wrap="word", font=("Consolas", 10), height=20, width=99,
+                               padx=12, pady=10)
+        scroll = ttk.Scrollbar(text_box, orient="vertical", command=self.details.yview)
+        self.details.configure(yscrollcommand=scroll.set)
+        self.details.grid(row=0, column=0, sticky="nsew"); scroll.grid(row=0, column=1, sticky="ns")
+        text_box.grid_rowconfigure(0, weight=1); text_box.grid_columnconfigure(0, weight=1)
+        self.details.insert("1.0", self.diff_text); self.details.configure(state="disabled")
+        if risky:
+            high_lines = self.diff_text.split("\n")
+            end = next((i for i, line in enumerate(high_lines) if not line.strip()), len(high_lines))
+            self.details.tag_configure("risk", foreground=YELLOW)
+            self.details.tag_add("risk", "1.0", f"{max(1, end)}.0")
+
+        tk.Label(frame, text="拒绝原因（可点选，也可自行输入）：" if language != EN else "Denial reason (pick one or type your own):",
+                 bg=BG, fg=MUTED, font=SMALL, anchor="w").pack(fill="x", pady=(12, 0))
+        self.note = tk.Entry(frame, bg=DEEP, fg=FG, insertbackground=FG, relief="flat", highlightthickness=1,
+                             highlightbackground=DEEP, highlightcolor=FG, font=BODY)
+        self.note.pack(fill="x", ipady=7, pady=(4, 6))
+        chips = tk.Frame(frame, bg=BG); chips.pack(fill="x")
+        for reason in ApprovalDialog.REASONS:
+            shown = tr(reason, language)
+            tk.Button(chips, text=shown,
+                      command=lambda value=shown: self.note.insert("end", value + ("; " if language == EN and self.note.get() else "；" if self.note.get() else "")),
+                      bg=DEEP, fg=FG, bd=0, relief="flat", highlightthickness=0, font=SMALL_BOLD, padx=8, pady=5).pack(side="left", padx=(0, 5))
+
+        self.risk_confirm = tk.BooleanVar(value=False)
+        if risky:
+            self.risk_check = tk.Checkbutton(
+                frame,
+                text="我已核对完整命令和影响，确认立即允许这些高风险更改。" if language != EN else "I have reviewed the full commands and impact and approve these high-risk changes now.",
+                variable=self.risk_confirm, command=self._sync_allow,
+                bg=BG, fg=YELLOW, activebackground=BG, activeforeground=FG, selectcolor=DEEP,
+                highlightthickness=0, font=SMALL_BOLD, anchor="w", justify="left", wraplength=810,
+            )
+            self.risk_check.pack(fill="x", pady=(12, 0))
+
+        buttons = tk.Frame(frame, bg=BG); buttons.pack(fill="x", pady=(14, 0))
+        self.allow_button = tk.Button(buttons, text="允许一次" if language != EN else "Allow once", command=self.allow,
+                                      bg=FG, fg=DEEP, disabledforeground=FAINT, bd=0, relief="flat", highlightthickness=0,
+                                      font=BOLD, padx=18, pady=8)
+        self.allow_button.pack(side="right")
+        tk.Button(buttons, text="拒绝" if language != EN else "Deny", command=self.deny,
+                  bg=DEEP, fg=FG, bd=0, relief="flat", highlightthickness=0, font=BOLD, padx=18, pady=8).pack(side="right", padx=(0, 8))
+        self._sync_allow()
+
+        self.update_idletasks()
+        width, height = max(900, self.winfo_reqwidth()), min(parent.winfo_screenheight() - 100, self.winfo_reqheight())
+        self.geometry(f"{width}x{height}+{parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)}+{parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)}")
+        self.grab_set(); self.focus_set()
+
+    def _sync_allow(self):
+        if hasattr(self, "allow_button"):
+            self.allow_button.configure(state="normal" if (not self.diff["high_risk_reasons"] or self.risk_confirm.get()) else "disabled")
+
+    def allow(self):
+        if self.diff["high_risk_reasons"] and not self.risk_confirm.get():
+            return
         self.result = (True, ""); self.destroy()
 
     def deny(self):
@@ -195,28 +284,35 @@ class SamaSSHApp:
             view_id = str(args.get("id", "overview")).strip().lower()
             if view_id == "metrics" and args.get("range"): self.view_range["metrics"] = str(args["range"])
             result = self.core.execute(name, args, actor=actor)
+            present = bool(args.get("present", True))
+            if present:
+                if view_id in self.pages:
+                    self._present_view(view_id)
+                if view_id == "files" and result.get("ready"):
+                    self._apply_files_view(result)
+                if is_ai:
+                    target = f"view.{view_id}" if f"view.{view_id}" in self.widgets else "sidebar.settings"
+                    self._highlight_widget(target, 3.2)
             self.core.record_user_read(name, result, actor)
-            if view_id in self.pages and (args.get("present", True)):
-                self._present_view(view_id)
-            if view_id == "files" and result.get("ready"):
-                self._apply_files_view(result)
-            if is_ai:
-                target = f"view.{view_id}" if f"view.{view_id}" in self.widgets else "sidebar.settings"
-                self._highlight_widget(target, 3.2)
             return result
         if name in ("files.list", "files.read"):
             result = self.core.execute(name, args, actor=actor)
-            self.core.record_user_read(name, result, actor)
             path = result.get("path", args.get("path", "/"))
-            if name == "files.list":
-                self.file_path.set(path); self._present_view("files"); self._files_loaded(result.get("entries", []), None)
-                if is_ai: self._highlight_widget("files.region.tree", 3.2)
-            else:
-                text = result.get("text", "")
-                self._dock_write(f"\n--- {path} · {result.get('bytes', 0)} bytes ---\n{text[:4000]}{'\\n…[truncated]' if len(text) > 4000 else ''}\n")
-                self._present_view("files")
-                if path in getattr(self, "file_rows", {}): self._highlight_widget(f"files.item.{path}", 3.2)
-                else: self._highlight_widget("files.region.tree", 3.2)
+            try:
+                if name == "files.list":
+                    if args.get("present", True):
+                        self.file_path.set(path); self._present_view("files"); self._files_loaded(result.get("entries", []), None)
+                        if is_ai: self._highlight_widget("files.region.tree", 3.2)
+                else:
+                    text = result.get("text", "")
+                    self._dock_write(f"\n--- {path} · {result.get('bytes', 0)} bytes{' · truncated' if result.get('truncated') else ''} ---\n{text[:4000]}{'\\n…[truncated]' if len(text) > 4000 else ''}\n")
+                    self._present_view("files")
+                    if path in getattr(self, "file_rows", {}): self._highlight_widget(f"files.item.{path}", 3.2)
+                    else: self._highlight_widget("files.region.tree", 3.2)
+            except Exception as exc:
+                raise CommandFailure("ui_update_failed", f"Read succeeded but the GUI update failed: {exc}", "Inspect the desktop UI and retry the read.") from exc
+            # Only record an ok read after the visible effect was applied successfully.
+            self.core.record_user_read(name, result, actor)
             return result
         if name in ("overview.get", "metrics.current", "metrics.summary", "processes.top", "actions.list", "activity.list", "changes.since"):
             result = self.core.execute(name, args, actor=actor)
@@ -251,59 +347,72 @@ class SamaSSHApp:
             if not isinstance(raw, dict): raise CommandFailure("invalid_argument", "config must be an object read from view.get id=settings.", "Send the whole editable config object.")
             try: new_config = AppConfig.from_dict(raw).normalized()
             except ValueError as exc: raise CommandFailure("invalid_config", str(exc), "Read view.get id=settings again and fix the reported field.")
-            return self._request_settings(new_config, actor, is_ai)
+            return self._request_settings(new_config, actor, is_ai, source_action="settings.update")
         if name == "language.set":
             wanted = str(args.get("language", ""))
             if wanted not in ("zh", "en"): raise CommandFailure("invalid_argument", "language must be zh or en.")
             candidate = copy.deepcopy(self.config).normalized(); candidate.language = wanted
-            return self._request_settings(candidate, actor, is_ai, only_language=True)
+            return self._request_settings(candidate, actor, is_ai, only_language=True, source_action="language.set")
         if name == "ui.dock.clear":
             self._clear_dock(); self.core.log.add(actor, name, "ok", "activity dock view cleared", target_id="activity.view", view="activity"); return {"ok": True}
         if name == "action.request":
             return self._request_action(str(args.get("id", "")), actor, None)
         raise CommandFailure("unknown_command", f"Unknown command: {name}", "Call system.describe.")
 
-    def _request_settings(self, candidate: AppConfig, actor: str, is_ai: bool, only_language: bool = False):
+    def _request_settings(self, candidate: AppConfig, actor: str, is_ai: bool, only_language: bool = False, source_action: str = "settings.update"):
+        old = copy.deepcopy(self.config)
+        diff = build_settings_diff(old, candidate)
+        applied = {
+            "ok": True, "status": "applied", "restart_required": diff["restart_required"],
+            "immediate_fields": diff["immediate_fields"], "restart_required_fields": diff["restart_fields"],
+        }
         if not is_ai:
-            old = self.config
-            self._apply_config_update(candidate, actor)
+            self._apply_config_update(candidate, actor, source_action=source_action, diff=diff)
             if only_language:
                 messagebox.showinfo("SamaSSH", "Language saved as English. Restart SamaSSH to apply." if candidate.language == "en" else "语言已设置为中文，请重新启动 SamaSSH 后生效。")
-            return {"ok": True, "status": "applied", "restart_required": candidate.language != self.lang or candidate.target != old.target or candidate.autonomy != old.autonomy}
+            return applied
         if self.config.autonomy == "read_only":
             raise CommandFailure("policy_read_only", "This target is read-only; configuration writes need confirm or allow.", "Ask the human to change policy in Target settings.")
         if self.config.autonomy == "confirm":
             self.pending_serial += 1; request_id = f"cfg-{self.pending_serial:04d}"
-            self.core.pending_approvals[request_id] = {"request_id": request_id, "action_id": "settings.update", "actor": actor}
+            self.core.pending_approvals[request_id] = {"request_id": request_id, "action_id": source_action, "actor": actor}
             self._highlight_widget("sidebar.settings", 30.0)
-            self.core.log.add(actor, "settings.update", "pending", f"settings change [{request_id}] awaits GUI approval", target_id="sidebar.settings", view="settings")
-            self.root.after(80, lambda: self._ask_settings_approval(candidate, actor, request_id, only_language))
-            return {"ok": True, "status": "pending_approval", "request_id": request_id, "hint": "Approve in SamaSSH GUI, then query events.wait or view.get id=settings."}
-        self._apply_config_update(candidate, actor)
+            summary = settings_diff_summary(diff)
+            detail = format_settings_diff(diff, self.lang)
+            self.core.log.add(actor, source_action, "pending", f"settings change [{request_id}] awaits GUI approval · {summary}", detail=detail, target_id="sidebar.settings", view="settings")
+            self.root.after(80, lambda: self._ask_settings_approval(candidate, actor, request_id, diff, source_action))
+            return {"ok": True, "status": "pending_approval", "request_id": request_id, "hint": "Approve in SamaSSH GUI, then query events.wait or view.get id=settings.", "restart_required": diff["restart_required"]}
+        self._apply_config_update(candidate, actor, source_action=source_action, diff=diff)
         self._highlight_widget("sidebar.settings", 3.2)
-        return {"ok": True, "status": "applied", "revision": self.core.revision}
+        return {**applied, "revision": self.core.revision}
 
-    def _ask_settings_approval(self, candidate, actor, request_id, only_language=False):
-        action = ActionSpec("settings.update", "Update SamaSSH settings", "Change saved local settings. Changes take effect after restart.", json.dumps({"autonomy": candidate.autonomy, "language": candidate.language, "target": candidate.target.name if candidate.target else None}, ensure_ascii=False), "confirm")
-        dialog = ApprovalDialog(self.root, action, actor, self.lang); self.root.wait_window(dialog)
+    def _ask_settings_approval(self, candidate, actor, request_id, diff, source_action="settings.update"):
+        dialog = SettingsApprovalDialog(self.root, actor, request_id, diff, self.lang); self.root.wait_window(dialog)
         allowed, note = dialog.result if dialog.result is not None else (False, "关闭窗口，未填写原因")
         self.core.pending_approvals.pop(request_id, None)
         if allowed:
-            self.core.log.add("你", "approval.granted", "ok", f"settings.update [{request_id}]"); self._apply_config_update(candidate, actor, request_id)
+            self.core.log.add("你", "approval.granted", "ok", f"{source_action} [{request_id}]", target_id="sidebar.settings", view="settings")
+            self._apply_config_update(candidate, actor, request_id, source_action, diff)
         else:
-            self.core.log.add("你", "approval.denied", "denied", f"settings.update [{request_id}] · {note or '未说明原因'}", target_id="sidebar.settings", view="settings")
+            self.core.log.add("你", "approval.denied", "denied", f"{source_action} [{request_id}] · {note or '未说明原因'}", target_id="sidebar.settings", view="settings")
 
-    def _apply_config_update(self, candidate: AppConfig, actor: str, request_id: str = ""):
+    def _apply_config_update(self, candidate: AppConfig, actor: str, request_id: str = "", source_action: str = "settings.update", diff: dict | None = None):
         old = self.config
+        if diff is None:
+            diff = build_settings_diff(old, candidate)
         candidate.save(); self.config = candidate; self.core.config = candidate; self.core.touch()
         self.lang_button.configure(text="Language: 中文" if candidate.language == "zh" else "Language: English")
         self.target = candidate.target; self._render_actions()
-        changed = []
-        if candidate.target != old.target: changed.append("target")
-        if candidate.autonomy != old.autonomy: changed.append("autonomy")
-        if candidate.language != old.language: changed.append("language")
-        self.core.log.add(actor, "settings.update", "ok", "changed: " + (", ".join(changed) or "policy values") + " · restart to apply", target_id="sidebar.settings", view="settings")
-        self.status_var.set("设置已保存，重启 SamaSSH 后生效 / Saved; restart SamaSSH to apply")
+        self.core.log.add(actor, source_action, "ok", "changed: " + settings_diff_summary(diff), detail=format_settings_diff(diff, self.lang), target_id="sidebar.settings", view="settings")
+        if diff["immediate_fields"] and diff["restart_fields"]:
+            status = "设置已保存：自主权限与动作立即生效；语言、目标等在重启后生效 / Saved: policy/actions active now; restart for the rest"
+        elif diff["immediate_fields"]:
+            status = "设置已保存，当前会话立即生效 / Saved; active in this session now"
+        elif diff["restart_fields"]:
+            status = "设置已保存，重启 SamaSSH 后生效 / Saved; restart SamaSSH to apply"
+        else:
+            status = "没有实际设置变更 / No effective settings changes"
+        self.status_var.set(status)
 
     def _build(self):
         root = self.root; root.grid_rowconfigure(0, weight=1); root.grid_columnconfigure(0, weight=1)
@@ -434,8 +543,14 @@ class SamaSSHApp:
     def _append_activity(self, event):
         stamp = datetime.fromtimestamp(event.ts).strftime("%H:%M:%S")
         detail = (" — " + event.detail[:180].replace("\n", " ")) if event.detail else ""
+        if event.action == "ui.dock.clear" and event.actor == "你（GUI）":
+            # The user asked for a blank dock; keep the clear event in the audit
+            # timeline, but do not immediately print that event back into it.
+            self.status_var.set(f"{event.actor} · {event.action} · {event.status}")
+            return
         self._dock_write(f"[{stamp}] [{event.actor}] {event.action} · {event.status} · {event.summary}{detail}\n")
-        self.status_var.set(f"{event.actor} · {event.action} · {event.status}")
+        if not (event.action in ("settings.update", "language.set", "approval.granted") and event.status == "ok"):
+            self.status_var.set(f"{event.actor} · {event.action} · {event.status}")
 
     def _pump(self):
         if self.closing: return
@@ -591,13 +706,18 @@ class SamaSSHApp:
             except tk.TclError: pass
         if getattr(self, "_tree_highlight", None):
             try:
-                self.file_tree.selection_remove(self._tree_highlight); self.file_tree.tag_remove("ai_focus", self._tree_highlight)
+                self.file_tree.item(self._tree_highlight, tags=())
+                self.file_tree.selection_remove(self._tree_highlight)
             except tk.TclError: pass
             self._tree_highlight = None
         self._highlighted_widget = None
 
     def _highlight_widget(self, target_id: str, seconds: float = 3.2):
         """Highlight the exact GUI object named by a semantic view, not just a page."""
+        if self._highlight_job is not None:
+            try: self.root.after_cancel(self._highlight_job)
+            except Exception: pass
+        self._clear_ai_highlight()
         if target_id.startswith("view."):
             page = target_id[5:]
             if page in self.pages: self._present_view(page)
@@ -608,17 +728,14 @@ class SamaSSHApp:
         if target_id.startswith("files.item.") and hasattr(self, "file_tree"):
             path = target_id[len("files.item."):]
             if self.file_tree.exists(path):
-                self._present_view("files"); self.file_tree.see(path); self.file_tree.selection_set(path)
-                self.file_tree.tag_configure("ai_focus", background="#6c5a16", foreground=FG); self.file_tree.tag_add("ai_focus", path)
+                self._present_view("files"); self.file_tree.see(path); self.file_tree.focus(path)
+                self.file_tree.tag_configure("ai_focus", background=YELLOW, foreground=DEEP)
+                self.file_tree.item(path, tags=("ai_focus",))
                 self._tree_highlight = path
             target_widget = self.widgets.get("files.region.tree")
         else:
             target_widget = self.widgets.get(target_id)
         if target_widget is None: return
-        if self._highlight_job is not None:
-            try: self.root.after_cancel(self._highlight_job)
-            except Exception: pass
-        self._clear_ai_highlight()
         try:
             target_widget.configure(highlightthickness=4, highlightbackground=YELLOW, highlightcolor=YELLOW)
             self._highlighted_widget = target_widget

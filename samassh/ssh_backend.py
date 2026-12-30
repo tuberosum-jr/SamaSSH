@@ -217,10 +217,10 @@ class SSHBackend:
                 attr = self._sftp.stat(path)
                 if not stat.S_ISREG(attr.st_mode or 0):
                     raise BackendError("Not a regular file.")
-                if (attr.st_size or 0) > max_bytes:
-                    raise BackendError(f"File too large; limit is {max_bytes} bytes.")
                 with self._sftp.open(path, "rb") as fh:
-                    return fh.read()
+                    # Read one byte past the preview limit so the caller can report
+                    # truncation accurately without assuming a file fits in memory.
+                    return fh.read(max_bytes)
             except BackendError:
                 raise
             except OSError as exc:

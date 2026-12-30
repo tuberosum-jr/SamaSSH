@@ -1,6 +1,6 @@
 # SamaSSH
 
-**A local-first, AI-native operations console — alpha 0.2 (semantic-view preview).**
+**A local-first, AI-native operations console — alpha 0.2.1 (semantic-view preview, security hardening).**
 
 `Sama` means “same, together, equal” in several Austronesian languages. SamaSSH is named for **equal access to the same capabilities**: an AI should not be a subordinate user of a human tool, and a human should not exist merely to operate things for an AI. Both are first-class users of the same state, actions and activity record.
 
@@ -29,7 +29,7 @@ SamaSSH is not an “AI-enhanced” SSH client, because that framing starts with
 
 Local-first suits small projects and small servers because the hard parts of a control plane — identity, policy, UI, audit and session state — are already local to a single owner. That removes multi-tenant hosting, distributed identity, HA infrastructure and per-seat SaaS costs. It is not the right trade-off for a large team needing central RBAC, shared live sessions and 24/7 server-side automation; that would require a separate team/control-plane design, not a cloud login bolted onto this alpha.
 
-> Status: architecture prototype. Alpha 0.2 adds canonical agent-readable **semantic views**, stable object IDs, a shared dispatcher for GUI controls and AI tools, exact object highlighting, and a long-poll event stream. Not every widget is generated from a view yet; see “Honest limits”.
+> Status: architecture prototype. Alpha 0.2 adds canonical agent-readable **semantic views**, stable object IDs, a shared dispatcher for GUI controls and AI tools, exact object highlighting, and a long-poll event stream. Alpha 0.2.1 is a security/protocol hardening patch; see [CHANGELOG.md](CHANGELOG.md). Not every widget is generated from a view yet; see “Honest limits”.
 
 ## What works in this alpha
 
@@ -47,10 +47,10 @@ Local-first suits small projects and small servers because the hard parts of a c
 
 - GUI navigation, refresh, connect, settings, language, file open/preview, action request and the dock clear button go through `SamaSSHApp.invoke(name,args,actor)` — the same dispatcher used by `samactl` and MCP. GUI settings save is also `settings.update`.
 - `refresh`, `connection.connect`, `settings.open`, `settings.update`, `language.set`, `action.request` and `ui.dock.clear` are in the command catalog with `effect` and `safety` metadata.
-- AI-initiated settings/policy/language changes respect `autonomy`: `read_only` refuses, `confirm` opens a GUI approval, `allow` applies immediately. A settings approval is recorded and the GUI highlights the exact settings button.
+- AI-initiated settings/policy/language changes respect `autonomy`: `read_only` refuses, `confirm` opens a GUI approval, `allow` applies immediately. A settings approval is recorded and the GUI highlights the exact settings button. The approval dialog shows a structured diff: every changed target field, full added/modified/deleted action commands and risk, and each field's actual timing. New actions, changed commands, new `read_only` actions, and autonomy becoming `allow` require an explicit high-risk confirmation checkbox.
 - AI operations highlight the exact registered object, not the whole page: e.g. an AI action request highlights `actions.item.reload-web`, then shows the same approval dialog as the human action button. `view.get` highlights its view region. Legacy commands highlight the matching region or the dock.
-- `events.wait cursor=<n> timeout_ms=<ms>` long-polls the shared event stream without blocking the GUI thread. A human or AI action wakes a waiting client. Events include `target_id`, `view` and `revision` when applicable.
-- `system.describe` now includes command `effect` and legacy markers; MCP exposes only `effect=read` commands, with typed argument schemas.
+- `events.wait cursor=<n> timeout_ms=<ms> limit=<n>` long-polls the shared event stream without blocking the GUI thread. A human or AI action wakes a waiting client. When `limit` truncates a backlog, `cursor` points at the last delivered event and `has_more` is true; `changes.since` pages forward the same way. Events include `target_id`, `view` and `revision` when applicable.
+- `system.describe` includes command `effect` and legacy markers. The MCP adapter builds an exact whitelist of `effect=read` commands from `read_only_commands`; `tools/call` rejects anything outside that whitelist before it reaches the bridge.
 
 - A desktop GUI with a **resizable bottom activity/command dock spanning the full window below both the sidebar and the workspace** (drag the sash). The dock height is remembered.
 - **English / 中文 are separate UI modes (not side-by-side bilingual labels).** Set `"language": "en"` or `"zh"` in the config, use `--lang en|zh` for a single launch, or click the sidebar language button. The button saves the setting and asks for a restart to apply it. Some runtime/status strings in English mode are still Chinese; see limits.
@@ -58,7 +58,7 @@ Local-first suits small projects and small servers because the hard parts of a c
 - Human typed high-level commands in the dock: `help`, `overview.get`, `metrics.summary range=1h`, `processes.top by=memory limit=5`, `activity.list`.
 - A local authenticated JSON bridge (`127.0.0.1` + per-session random token) used by a separate CLI process. External tools do not need keyboard/mouse/screenshot control.
 - `samactl.py --json ...`: compact machine-readable commands for agents that can run a shell.
-- `samactl_mcp.py`: experimental MCP stdio adapter exposing only read-only commands (including `view.*` and `events.wait`) with typed input schemas.
+- `samactl_mcp.py`: experimental MCP stdio adapter exposing only read-only commands (including `view.*` and `events.wait`) with typed input schemas. Both `tools/list` and `tools/call` enforce the same allowlist.
 - Configured actions from the local target profile, shared by GUI buttons and `action.request`. In `confirm` mode a request becomes a GUI approval; denial supports clickable reasons plus free text, which is logged and visible to agents via `activity.list` / `changes.since`.
 - Live system overview, per-process sampling, local 1-hour charts, and read-only remote SFTP file preview.
 - Human GUI actions appear in the activity timeline; machine calls also appear there. This is the beginning of the shared event model.
@@ -97,7 +97,7 @@ python samactl.py --json changes.since cursor=0
 
 ## Configure a real target
 
-Open **Target settings** in the sidebar. The graphical dialog edits the target name, host, port, username, SSH key path, monitored systemd services, configured actions (add/edit/delete), AI action policy and UI language, then writes the JSON config for you. Connection, policy and language changes take effect after restarting SamaSSH. **Open config folder** opens Explorer with the config file selected (and **Copy path** is the fallback); a starter config is created if none exists yet.
+Open **Target settings** in the sidebar. The graphical dialog edits the target name, host, port, username, SSH key path, monitored systemd services, configured actions (add/edit/delete), AI action policy and UI language, then writes the JSON config for you. **AI action policy and the configured action list take effect immediately in the current session** after saving/approval; target connection settings, interface language and dock height take effect after restarting SamaSSH. **Open config folder** opens Explorer with the config file selected (and **Copy path** is the fallback); a starter config is created if none exists yet.
 
 You can still edit the file directly, or run `python samactl.py init` / use `examples/config.example.json`:
 
@@ -115,7 +115,7 @@ You can still edit the file directly, or run `python samactl.py init` / use `exa
 }
 ```
 
-`autonomy`: `read_only` refuses non-read-only actions, `confirm` asks in GUI, `allow` executes configured actions without a prompt (deliberate unsafe mode for a session; treat the config as root authority). The SSH host key must already be in `~/.ssh/known_hosts`; passphrases are requested in memory and never stored or logged. The alpha has no password authentication.
+`autonomy`: `read_only` refuses non-read-only actions, `confirm` asks in GUI, `allow` executes configured actions without a prompt (deliberate unsafe mode for a session; treat the config as root authority). Changing `autonomy` or `actions` takes effect immediately in the running session; language, target connection settings and dock height require restart. In `allow`, later AI `settings.update` requests apply without a prompt, so approve that mode only for a fully trusted agent/session. The SSH host key must already be in `~/.ssh/known_hosts`; passphrases are requested in memory and never stored or logged. The alpha has no password authentication.
 
 ## Architecture
 
@@ -151,7 +151,7 @@ A view result has a `view` envelope (`id`, localized title, global `revision`), 
  "actions":[{"id":"actions.item.reload-web.request","command":"action.request","args":{"id":"reload-web"},"enabled":true}]}
 ```
 
-`view.get` is not "the human's current tab": AI can request any view independently. If `present` is true (default), the GUI follows to that view and highlights its region. Human current scroll position, hover state and modal pixel layout are intentionally not part of the semantic model. Human-only approval buttons remain human-only.
+`view.get` is not "the human's current tab": AI can request any view independently. If `present` is true (default), the GUI follows to that view and highlights its region. With `present=false`, the call is data-only: it does not switch pages, replace the visible Files table, or add a highlight. `files.list` with `present=false` follows the same rule. Human current scroll position, hover state and modal pixel layout are intentionally not part of the semantic model. Human-only approval buttons remain human-only.
 
 ## Honest limits of this alpha
 
@@ -159,11 +159,12 @@ A view result has a `view` envelope (`id`, localized title, global `revision`), 
 - `confirm` and `allow` apply to configured **actions, settings updates and language changes**. Refreshing, connecting and opening the settings dialog are classified as safe; reading views/files is read-only. Arbitrary root terminal is still not exposed to machine clients.
 - Denial reasons currently: quick chips edit the text box (they do not send immediately); the exact text is recorded in the audit event. A structured machine-readable reason code list is a next step.
 - The local bridge reuses the already-unlocked GUI session. If the GUI is closed, `samactl` returns `bridge_unavailable`. This avoids storing the SSH passphrase. `bridge.json` holds a bearer token for the lifetime of the process (ACL/user-private app data, localhost only).
-- MCP adapter is experimental and only covers `effect=read` commands. Its tool list/schema and stdio handshake were tested locally, not against every MCP client.
+- MCP adapter is experimental and only covers `effect=read` commands; `tools/call` now enforces that whitelist instead of trusting a hidden `tools/list`. Its stdout is UTF-8. Tool list/schema and stdio handshake were tested locally, not against every MCP client.
 - GUI is still Tk. This alpha intentionally isolates the core so a TypeScript/WebView front-end can replace or sit beside it later without changing machine clients.
 - **Semantic views are a first slice, not total GUI/world parity.** The GUI still hand-builds its widgets and formats some values itself; it is not generated from the view payload yet. View-backed pages and IDs are covered for overview/metrics/files/actions/settings/guide, but settings-editor subdialogs and dialog-level buttons like Add/Edit/Delete action are not separate machine affordances yet (the whole settings object is editable with `settings.update`). A handful of older widget states and modal contents (passphrase input, approval note) remain human-only.
 - English mode still has some Chinese runtime/status text left; language is a setting and the two modes are not intentionally mixed side by side, but full string coverage is unfinished. Event long-poll covers activity/operation events; it does not push every 2-second metric sample individually.
-- Before publishing a release: add a proper license/notice audit, CI matrices, signed builds, config validation, upgrade migration, redaction rules and an independent security review. Do not commit `%APPDATA%` data, private keys or real host information.
+- Before a stable release: add a proper license/notice audit, CI matrices, signed builds, config validation, upgrade migration, redaction rules and an independent security review. Do not commit `%APPDATA%` data, private keys or real host information.
+- On Windows, `bridge.json` is protected with `chmod`-style calls that do not set an ACL. The default per-user `%APPDATA%` location is the intended protection; if `SAMASSH_HOME` points to a directory inheriting access for other local users, those users may be able to read the bridge token. Harden the ACL or choose a private directory.
 
 ## Development / packaged layout
 
@@ -187,7 +188,7 @@ MIT for this prototype. Before redistribution audit third-party dependency licen
 
 # SamaSSH（中文说明）
 
-**本地优先、为 AI 而生的操作台 — Alpha 0.2（语义视图预览版）。**
+**本地优先、为 AI 而生的操作台 — Alpha 0.2.1（语义视图预览版，安全加固）。**
 
 “Sama”在多种南岛语言中有“相同、一起、平等”之意。SamaSSH 的名字强调**平等访问同一组能力**：AI 不应只是人类工具的附属用户，人也不应只是替 AI 操作的人员。两者是同一份状态、同一组动作、同一条活动记录的平等使用者。
 
@@ -223,19 +224,19 @@ MIT for this prototype. Before redistribution audit third-party dependency licen
 - `view.describe` 列出视图：`overview`、`metrics`、`files`、`actions`、`settings`、`guide`。
 - `view.get id=overview` 返回 `overview.metric.cpu`、`overview.service.nginx.service` 这类稳定对象 ID，以及值、单位、状态、数据年龄；它对应 GUI 卡片/服务的数据，不是截图或控件树。
 - 每个对象带自己的可执行 affordance；例如 `actions.item.reload-web` 的动作是 `action.request(id=reload-web)`。`global.refresh`、`sidebar.settings`、`sidebar.language`、`dock.clear` 等按钮也有稳定 ID。
-- `view.get id=settings` 暴露可编辑配置和字段对象；`settings.update`、`language.set` 与动作走同一权限策略。`confirm` 时 AI 的设置变更也会在 GUI 弹出批准窗口；`read_only` 拒绝；`allow` 直接应用。批准/拒绝按钮不会暴露给 AI。
+- `view.get id=settings` 暴露可编辑配置和字段对象；`settings.update`、`language.set` 与动作走同一权限策略。`confirm` 时 AI 的设置变更也会在 GUI 弹出批准窗口；`read_only` 拒绝；`allow` 直接应用。批准/拒绝按钮不会暴露给 AI。批准窗显示结构化 diff：目标每个变更字段、新增/修改/删除动作的完整命令与 risk、各字段生效时机；新增动作、改命令、新增 `read_only` 动作、自主权限变为 `allow` 时须额外勾选高风险确认。
 - `view.get id=actions` 的 `approvals` 列出待批准请求，但不给 AI “允许/拒绝”的动作——治理权仍属于人。
 - `view.get id=files path=/srv/site` 返回文件/目录对象与预览/打开 affordance，并把 Files 页面更新到同一路径。
 - `view.get id=metrics` 包含四个图表对象，以及 Metrics 页面底部显示的进程 Top 对象；`verbose=true` 才附带抽样的 points。
 - GUI 的导航、刷新、连接、设置、语言、文件打开/预览、动作请求、清空 dock 现在都走 `SamaSSHApp.invoke(name,args,actor)`，与 `samactl`/MCP 是同一 dispatcher。GUI 设置保存也走 `settings.update`。
 - AI 操作会按语义对象 ID 给具体控件加黄框：动作请求高亮对应 `actions.item.<id>`，设置更新高亮设置按钮，view.get 高亮对应 view 区域。旧命令尽量映射到对应区域/活动台。
-- `events.wait cursor=<n> timeout_ms=<ms>` 在 HTTP 线程长轮询共享事件流，不阻塞 GUI；人的操作也会唤醒等待的 AI。事件带 `target_id`、`view`、`revision`（适用时）。MCP 只暴露 `effect=read` 的命令，参数 schema 带 boolean/integer/string 类型。
+- `events.wait cursor=<n> timeout_ms=<ms> limit=<n>` 在 HTTP 线程长轮询共享事件流，不阻塞 GUI；人的操作也会唤醒等待的 AI。`limit` 截断积压时，`cursor` 是本次实际交付的最后一条事件，并返回 `has_more`；`changes.since` 同样向前分页，不漏事件。事件带 `target_id`、`view`、`revision`（适用时）。MCP 从 `read_only_commands` 构建精确白名单，`tools/list` 与 `tools/call` 都强制校验 `effect=read`。
 
 - 深灰三色 GUI；**底部可拖动调节高度的「活动与命令」面板横跨整个窗口**，位于侧栏和主工作区下方；高度会保存。
 - **中文和英文是两种独立界面语言（不是并排显示）。** 可在配置里设置 `"language": "en"` 或 `"zh"`，启动时加 `--lang en|zh`，或点侧栏的语言按钮。按钮会保存设置并提示重启后生效。英文模式仍有少量运行时/状态文本是中文，见限制。
 - 当外部 AI 执行读取或动作时，GUI 自动切到对应页面，并给对应区域加**黄色边框**提示；查询活动记录时高亮底部活动台。人和 AI 的操作同时出现在时间线。
 - 本地 `127.0.0.1` + 随机令牌的 JSON 桥接，复用已解锁的 GUI SSH 会话；`samactl.exe --json ...` 给能运行命令的 Agent 使用。
-- `samactl_mcp.py` 是实验性的 MCP stdio 适配器。
+- `samactl_mcp.py` 是实验性的 MCP stdio 适配器，只暴露只读命令；`tools/call` 会用精确白名单拒绝写/UI 工具，不会交给本机桥执行。
 - 配置驱动的通用 Linux/OpenSSH 目标与动作，不含任何个人主机、路径或产品名。动作有 `read_only / confirm / allow` 权限策略；`confirm` 模式由 GUI 显示待批准命令，拒绝可点原因并自由输入，结果可供 AI 查询。
 - 概览、每 2 秒采样、本地历史与 1 小时折线图、只读 SFTP 文件预览。
 - 数据目录：优先 `%APPDATA%\SamaSSH`；若不可写，自动退回到程序旁边的 `data`、用户目录或系统临时目录，不会在启动时崩溃。
@@ -254,10 +255,10 @@ samactl.exe --json action.request id=reload-web
 samactl.exe --json changes.since cursor=0
 ```
 
-真实目标可以在侧栏 **目标设置** 的图形窗口里编辑：名称、主机、端口、用户名、SSH 密钥路径、监控的 systemd 服务、动作（添加/编辑/删除）、AI 动作权限和界面语言，保存时会自动写入 `%APPDATA%\SamaSSH\config.json`（或回退的数据目录）。连接、权限或语言变更需重启 SamaSSH 生效。**打开配置文件夹** 会在资源管理器中选中配置文件，失败时可点 **复制路径**；若还没有配置会先生成可编辑的示例。仍可直接编辑 JSON 或运行 `python samactl.py init`。SSH 主机密钥必须已存在于 `~/.ssh/known_hosts`，口令仅在内存中询问，不保存。
+真实目标可以在侧栏 **目标设置** 的图形窗口里编辑：名称、主机、端口、用户名、SSH 密钥路径、监控的 systemd 服务、动作（添加/编辑/删除）、AI 动作权限和界面语言，保存时会自动写入 `%APPDATA%\SamaSSH\config.json`（或回退的数据目录）。**AI 动作权限与已配置动作在保存或批准后立即在当前会话生效**；连接目标、界面语言和停靠栏高度需重启 SamaSSH。`allow` 下后续 AI `settings.update` 直接生效，只应对完全信任的 Agent/会话启用。**打开配置文件夹** 会在资源管理器中选中配置文件，失败时可点 **复制路径**；若还没有配置会先生成可编辑的示例。仍可直接编辑 JSON 或运行 `python samactl.py init`。SSH 主机密钥必须已存在于 `~/.ssh/known_hosts`，口令仅在内存中询问，不保存。
 
 ## Alpha 限制
 
-这是架构原型，不是完成品：尚无部署/回滚、终端页、远端常驻历史采集器或 Windows 桌面自动化；任意 root 终端默认不开放给机器接口；拒绝原因目前写在审计事件文本里，尚未拆成稳定的原因代码。`confirm/allow` 现已覆盖配置动作、设置写入和语言修改；刷新、连接、打开设置对话框属于安全操作。MCP 的 stdio 握手、工具类型和只读边界已本地测试，但尚未逐一验证所有 MCP 客户端。
+这是架构原型，不是完成品：尚无部署/回滚、终端页、远端常驻历史采集器或 Windows 桌面自动化；任意 root 终端默认不开放给机器接口；拒绝原因目前写在审计事件文本里，尚未拆成稳定的原因代码。`confirm/allow` 现已覆盖配置动作、设置写入和语言修改；刷新、连接、打开设置对话框属于安全操作。MCP 的 stdio 握手、工具类型和 `tools/call` 只读白名单已本地测试，但尚未逐一验证所有 MCP 客户端。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-**语义视图仍是第一版，不是完整 GUI/世界镜像。** GUI 仍手写控件并自行格式化一部分数值，还不是从 view 自动生成；设置子弹窗的“添加/编辑/删除动作”等按钮没有逐个成为独立机器 affordance（但整个设置对象可通过 `settings.update` 修改）；密码短语输入和审批备注等属于人机治理交互，不提供给 AI；英文模式仍有少量运行时中文文本；`events.wait` 长轮询覆盖操作事件，不会为每个 2 秒采样点单独推事件。正式发布前还需要 CI、签名、依赖许可证审计和独立安全审查。许可证为 MIT（第三方依赖需另行核对声明）。
+**语义视图仍是第一版，不是完整 GUI/世界镜像。** GUI 仍手写控件并自行格式化一部分数值，还不是从 view 自动生成；设置子弹窗的“添加/编辑/删除动作”等按钮没有逐个成为独立机器 affordance（但整个设置对象可通过 `settings.update` 修改）；密码短语输入和审批备注等属于人机治理交互，不提供给 AI；英文模式仍有少量运行时中文文本；`events.wait` 长轮询覆盖操作事件，不会为每个 2 秒采样点单独推事件。正式稳定版前还需要 CI、签名、依赖许可证审计和独立安全审查。Windows 上 `bridge.json` 的 chmod 不会设置 ACL；默认用户私有 `%APPDATA%` 是预期保护，若 `SAMASSH_HOME` 指向其他本地用户可继承读取的目录，桥接令牌可能暴露。许可证为 MIT（第三方依赖需另行核对声明）。

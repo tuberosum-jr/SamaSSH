@@ -115,7 +115,8 @@ class SettingsDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         body = tk.Frame(self, bg=BG, padx=24, pady=20); body.pack(fill="both", expand=True)
         tk.Label(body, text=self._t("目标与策略设置", "Target & policy settings"), bg=BG, fg=FG, font=(FONT, 16, "bold"), anchor="w").pack(fill="x")
-        tk.Label(body, text=self._t("在这里编辑并保存；连接、权限或语言变更会在重启后生效。", "Edit and save here. Connection, policy or language changes apply after restart."),
+        tk.Label(body, text=self._t("在这里编辑并保存；动作权限与动作列表保存后立即在当前会话生效；连接目标、界面语言和停靠栏高度重启后生效。",
+                                     "Edit and save here. AI action policy and configured actions take effect immediately in this session; target connection, interface language and dock height apply after restart."),
                  bg=BG, fg=MUTED, font=SMALL, anchor="w").pack(fill="x", pady=(3, 12))
 
         self.vars: dict[str, tk.StringVar] = {}
@@ -177,7 +178,7 @@ class SettingsDialog(tk.Toplevel):
         texts = {
             "read_only": ("非只读动作会被拒绝；只读诊断动作可执行。", "Non-read-only actions are refused; read-only diagnostic actions may run."),
             "confirm": ("外部 AI 请求动作时，在 GUI 中显示待批准命令；人可允许一次或拒绝并填写原因。", "External AI action requests show the exact command for human approval; allow once or deny with a reason."),
-            "allow": ("外部 AI 可直接执行已配置动作，无需逐次确认。仅用于你完全信任的会话。", "External AI may run configured actions without per-request confirmation. Use only for a trusted session."),
+            "allow": ("保存后当前会话立即生效：外部 AI 可直接执行已配置动作和后续设置更改，无需逐次确认。仅用于你完全信任的会话。", "Takes effect immediately: external AI may run configured actions and later settings changes without per-request confirmation. Use only for a trusted session."),
         }
         zh, en = texts.get(value, texts["confirm"]); return self._t(zh, en)
 
@@ -258,5 +259,5 @@ class SettingsDialog(tk.Toplevel):
             except Exception as exc:
                 messagebox.showerror(self._t("保存失败", "Save failed"), str(exc), parent=self); return
             if accepted is False: return
-        messagebox.showinfo(self._t("已保存", "Saved"), self._t("配置已保存。连接、权限或语言变更需要重启 SamaSSH 后生效。", "Settings saved. Restart SamaSSH for connection, policy or language changes to take effect."), parent=self)
+        messagebox.showinfo(self._t("已保存", "Saved"), self._t("配置已保存。AI 动作权限与动作列表已在当前会话立即生效；连接目标、界面语言和停靠栏高度需重启 SamaSSH 后生效。", "Settings saved. AI action policy and configured actions are active in this session now; target connection, interface language and dock height take effect after restarting SamaSSH."), parent=self)
         self.destroy()

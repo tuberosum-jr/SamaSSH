@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import threading
 import time
 from collections import deque
@@ -78,6 +79,14 @@ class ActivityLog:
                 self._lock.wait(remaining)
             rows = [event for event in self.events if event.id > since]
         return [event.public() for event in rows]
+
+    def page(self, since: int = 0, limit: int = 50, verbose: bool = False) -> tuple[list[dict], bool]:
+        """Return the earliest events after ``since``, without skipping a tail."""
+        with self._lock:
+            rows = [event for event in self.events if event.id > since]
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+        return [event.public(verbose) for event in rows], has_more
 
 
 COMMANDS = [
@@ -195,10 +204,19 @@ class SamaSSHCore:
             from .views import get_view
             return get_view(self, args)
         if name == "events.wait":
-            cursor = int(args.get("cursor", self.log.cursor()))
-            timeout_ms = max(0, min(30000, int(args.get("timeout_ms", 1000))))
+            try:
+                cursor = int(args.get("cursor", self.log.cursor()))
+                timeout_ms = int(args.get("timeout_ms", 1000))
+                limit = int(args.get("limit", 50))
+            except (TypeError, ValueError):
+                raise CommandFailure("invalid_argument", "cursor, timeout_ms and limit must be integers.")
+            if not 1 <= limit <= 200:
+                raise CommandFailure("invalid_argument", "limit must be an integer from 1 to 200.")
+            timeout_ms = max(0, min(30000, timeout_ms))
             rows = self.log.wait(cursor, timeout_ms)
-            return {"ok": True, "events": rows[:max(1, min(200, int(args.get("limit", 50))))], "cursor": self.log.cursor(), "timed_out": not rows}
+            delivered = rows[:limit]
+            next_cursor = delivered[-1]["id"] if delivered else cursor
+            return {"ok": True, "events": delivered, "cursor": next_cursor, "timed_out": not rows, "has_more": len(rows) > len(delivered)}
         if name in ("action.request", "refresh", "connection.connect", "settings.open", "settings.update", "language.set", "ui.dock.clear"):
             if name == "action.request":
                 action = next((a for a in self.config.actions if a.id == str(args.get("id", ""))), None)
@@ -211,9 +229,16 @@ class SamaSSHCore:
             rows = self.log.list(limit=int(args.get("limit", 20)), verbose=bool(args.get("verbose")))
             return {"ok": True, "events": rows, "cursor": self.log.cursor()}
         if name == "changes.since":
-            cursor = int(args.get("cursor", 0))
-            rows = self.log.list(limit=int(args.get("limit", 50)), since=cursor, verbose=bool(args.get("verbose")))
-            return {"ok": True, "events": rows, "cursor": self.log.cursor()}
+            try:
+                cursor = int(args.get("cursor", 0))
+                limit = int(args.get("limit", 50))
+            except (TypeError, ValueError):
+                raise CommandFailure("invalid_argument", "cursor and limit must be integers.")
+            if not 1 <= limit <= 200:
+                raise CommandFailure("invalid_argument", "limit must be an integer from 1 to 200.")
+            rows, has_more = self.log.page(cursor, limit, bool(args.get("verbose")))
+            next_cursor = rows[-1]["id"] if rows else cursor
+            return {"ok": True, "events": rows, "cursor": next_cursor, "has_more": has_more}
         if name == "overview.get":
             ov = self._need(self.overview, "overview")
             result = {"ok": True, "schema": self.SCHEMA, "target": self._target_public(), "hostname": ov.get("hostname"),
@@ -246,17 +271,36 @@ class SamaSSHCore:
             path = str(args.get("path", "")).strip()
             if not path.startswith("/"):
                 raise CommandFailure("invalid_argument", "path must be absolute.", "Example: /etc")
-            return {"ok": True, "path": path, "entries": self.backend.list_dir(path)}
+            try:
+                entries = self.backend.list_dir(path)
+            except CommandFailure:
+                raise
+            except Exception as exc:
+                raise CommandFailure("backend_error", str(exc), "Check the path and connection.") from exc
+            self.files_path = path; self.files_entries = entries
+            return {"ok": True, "path": path, "entries": entries}
         if name == "files.read":
             path = str(args.get("path", "")).strip()
             if not path.startswith("/"):
                 raise CommandFailure("invalid_argument", "path must be absolute.")
-            data = self.backend.read_file(path, max_bytes=max(1, min(264000, int(args.get("max_bytes", 131072)))))
             try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
+                limit = max(1, min(264000, int(args.get("max_bytes", 264000))))
+            except (TypeError, ValueError):
+                raise CommandFailure("invalid_argument", "max_bytes must be an integer.")
+            try:
+                raw = self.backend.read_file(path, max_bytes=limit + 1)
+            except CommandFailure:
+                raise
+            except Exception as exc:
+                raise CommandFailure("backend_error", str(exc), "Check the path and connection.") from exc
+            truncated = len(raw) > limit
+            data = raw[:limit]
+            try:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+                text = decoder.decode(data, final=not truncated)
+            except UnicodeDecodeError as exc:
                 raise CommandFailure("not_text", "File is not valid UTF-8 text.", "Only text files can be read in this alpha.")
-            return {"ok": True, "path": path, "bytes": len(data), "truncated": len(data) >= 264000, "text": text}
+            return {"ok": True, "path": path, "bytes": len(data), "truncated": truncated, "text": text}
         raise CommandFailure("not_implemented", "Command handler is not implemented.")
 
     def _current_compact(self) -> dict:
